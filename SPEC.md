@@ -843,9 +843,16 @@ the whole repository is never held at once.
 
 [[R-EXCL-70]] Listings are yielded in the id order the caller gave, so labels
 and `targets` still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] A
-snapshot `find` did not report (a failed batch, or a snapshot with no matches at
-all) is retried with `restic ls --long` rather than assumed empty: one
-unreadable snapshot still cannot void the rest of the plan.
+snapshot `find` did not report (one with no matches at all) is retried with
+`restic ls --long` rather than assumed empty. A listing that **fails** is not a
+missing tree: restic's own exit status is the difference, and it is never
+discarded. `repo_listing()` raises `RepoQueryError` exactly as
+`repo_snapshots()` does, the first failed `find` batch ends the stream instead
+of probing later batches, and `plan()` stops at the first failure and carries it
+as `query_error` with no partial plan. One unreadable snapshot can therefore
+void the plan (unlike a walk error, [[R-EXCL-43]]), because an empty table is
+indistinguishable from a clean repository: `show excludes --repo` exits 30/41,
+and `apply` refuses to queue or rewrite.
 
 [[R-EXCL-72]] A TOTAL is the sum of **apparent** bytes across its sources. Restic
 deduplicates by chunk and neither `ls` nor `find` carries chunk IDs, so an exact

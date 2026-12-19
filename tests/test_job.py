@@ -688,7 +688,7 @@ class TestFakeResticHarness:
 
     def test_bulk_listing_keeps_an_explicitly_empty_tree(
         self, monkeypatch, tmp_path
-    ):
+    ):  # [[R-EXCL-71]]
         """An object with `matches: []` is a reported, empty tree, not a miss:
         restic normally omits those, but the parser must not confuse the two."""
         rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
@@ -701,10 +701,11 @@ class TestFakeResticHarness:
         )
         assert dict(runner.repo_listings(["a" * 64])) == {"a" * 64: []}
 
-    def test_bulk_listing_continues_after_a_failed_batch(
+    def test_bulk_listing_stops_at_a_failed_batch(
         self, monkeypatch, tmp_path
     ):  # [[R-EXCL-71]]
-        """A dead batch yields nothing for its ids; later batches still run."""
+        """A failed batch raises and later batches are not probed: restic said
+        the read failed, and an empty answer would say it succeeded."""
         rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
         runner = job_mod.Runner(rj)
         ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
@@ -712,25 +713,17 @@ class TestFakeResticHarness:
 
         def flaky(cmd, timeout=None):
             calls.append(cmd)
-            if len(calls) == 1:
-                raise subprocess.CalledProcessError(1, cmd)
-            return subprocess.CompletedProcess(
-                cmd, 0,
-                json.dumps([{
-                    "snapshot": ids[Runner._FIND_BATCH],
-                    "matches": [{"path": "/bak/x", "type": "dir"}],
-                }]),
-                "",
-            )
+            raise subprocess.CalledProcessError(11, cmd)
 
         monkeypatch.setattr(runner, "run_command", flaky)
-        assert dict(runner.repo_listings(ids)) == {
-            ids[Runner._FIND_BATCH]: [("/bak/x", 0, True)],
-        }
-        assert len(calls) == 2
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            list(runner.repo_listings(ids))
+        assert caught.value.returncode == 11
+        assert caught.value.retryable is True
+        assert len(calls) == 1, "no later batch after the first failure"
 
     @pytest.mark.parametrize("stdout", ["not json", '{"snapshot": "x"}'])
-    def test_bulk_listing_yields_nothing_for_unusable_output(
+    def test_bulk_listing_raises_for_unusable_output(
         self, monkeypatch, tmp_path, stdout
     ):  # [[R-EXCL-71]]
         rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
@@ -741,7 +734,8 @@ class TestFakeResticHarness:
                 cmd, 0, stdout, ""
             ),
         )
-        assert list(runner.repo_listings(["a" * 64])) == []
+        with pytest.raises(job_mod.RepoQueryError):
+            list(runner.repo_listings(["a" * 64]))
 
     def test_bulk_listing_yields_nothing_when_restic_fails(
         self, monkeypatch, tmp_path
@@ -753,7 +747,31 @@ class TestFakeResticHarness:
             raise subprocess.CalledProcessError(1, cmd)
 
         monkeypatch.setattr(runner, "run_command", boom)
-        assert list(runner.repo_listings(["a" * 64])) == []
+        with pytest.raises(job_mod.RepoQueryError):
+            list(runner.repo_listings(["a" * 64]))
+
+    def test_repo_listing_raises_when_restic_fails(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """One snapshot, same contract as the bulk path: failure is not []."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+
+        def boom(cmd, timeout=None):
+            raise subprocess.CalledProcessError(12, cmd)
+
+        monkeypatch.setattr(runner, "run_command", boom)
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            runner.repo_listing("a" * 64)
+        assert caught.value.returncode == 12
+
+        def timed_out(cmd, timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout or 1)
+
+        monkeypatch.setattr(runner, "run_command", timed_out)
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            runner.repo_listing("a" * 64)
+        assert caught.value.returncode is None
 
     def test_bulk_listing_timeout_grows_with_the_batch(
         self, monkeypatch, tmp_path

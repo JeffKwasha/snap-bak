@@ -961,9 +961,10 @@ class Runner:
     #
     # Public because apply.py is a collaborator: planning and executing an
     # apply-excludes legitimately needs to list snapshots and read stored
-    # snapshot metadata. The listing degrades to empty on a dead repo rather
-    # than raising, so an inspection reports what it could not read instead of
-    # crashing.
+    # snapshot metadata. Every one of them raises RepoQueryError when restic
+    # could not answer: an empty listing is indistinguishable from an empty
+    # repository, and an inspection must never report the second when it saw
+    # the first.
 
     # Snapshot ids per `restic find`: enough that process startup is amortised,
     # few enough that one batch's parsed JSON stays a bounded share of memory.
@@ -1000,15 +1001,22 @@ class Runner:
         return data
 
     def repo_listing(self, snapshot_id: str):
-        """(path, size, is_dir) triples for one stored snapshot (metadata only)."""
+        """(path, size, is_dir) triples for one stored snapshot (metadata only).
+
+        Raises `RepoQueryError` when restic could not list it; `[]` means
+        restic answered and the tree holds nothing to report.
+        """
         try:
             out = self.run_command(
                 self._restic_cmd("ls") + ["--long", snapshot_id],
                 timeout=config.REPO_CHECK_TIMEOUT,
             )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.error(f"Cannot list snapshot {snapshot_id[:8]}: {e}")
-            return []
+        except subprocess.CalledProcessError as e:
+            raise RepoQueryError(
+                self.repo.path, e.returncode, _stderr_excerpt(e)
+            ) from e
+        except subprocess.TimeoutExpired as e:
+            raise RepoQueryError(self.repo.path, None, f"timed out: {e}") from e
         return list(excludes.parse_ls_long(out.stdout or ""))
 
     def repo_listings(
@@ -1034,10 +1042,11 @@ class Runner:
 
         Yields `(id, rows)` in the order the ids were given, for the snapshots
         `find` reported. A snapshot with no matches at all may be absent, and
-        a failed batch yields nothing for its ids: the caller retries whatever
-        was not listed with `repo_listing()`, so a bulk failure never reads as
-        "nothing found". If that retry fails too, `repo_listing()`'s own
-        contract applies: logged, and empty.
+        the caller retries whatever was not listed with `repo_listing()`.
+
+        Raises `RepoQueryError` when a batch fails or its output cannot be
+        parsed, and stops there: later batches are not probed. restic already
+        said the read failed, and an empty answer would say it succeeded.
         """
         ids = list(snapshot_ids)
         for start in range(0, len(ids), self._FIND_BATCH):
@@ -1052,25 +1061,30 @@ class Runner:
             timeout = config.REPO_CHECK_TIMEOUT * len(chunk)
             try:
                 out = self.run_command(cmd, timeout=timeout)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-                # The per-snapshot fallback still answers, so this is slow,
-                # not wrong: a warning, not an error.
-                logger.warning("Cannot list stored snapshots in bulk: %s", e)
-                continue
+            except subprocess.CalledProcessError as e:
+                raise RepoQueryError(
+                    self.repo.path, e.returncode, _stderr_excerpt(e)
+                ) from e
+            except subprocess.TimeoutExpired as e:
+                raise RepoQueryError(
+                    self.repo.path, None, f"timed out: {e}"
+                ) from e
             try:
                 data = json.loads(out.stdout or "[]")
             except ValueError as e:
-                logger.warning("Cannot parse stored listing: %s", e)
-                continue
+                raise RepoQueryError(
+                    self.repo.path, None, f"unparseable listing: {e}"
+                ) from e
             # The raw text is not needed once parsed, and it is the largest
             # copy: dropping it here is what makes "bounded by a batch" true
             # while the rows are yielded.
             out = None
             if not isinstance(data, list):
-                logger.warning("Cannot parse stored listing: expected a JSON array")
-                continue
+                raise RepoQueryError(
+                    self.repo.path, None, "unparseable listing: expected a JSON array"
+                )
             by_id = _find_rows(data)
-            # The parsed document is no longer needed: `rows` holds every
+            # The parsed document is no longer needed: `by_id` holds every
             # value the caller uses, so the match dicts can be freed now
             # rather than when the batch's last row is consumed.
             data = None

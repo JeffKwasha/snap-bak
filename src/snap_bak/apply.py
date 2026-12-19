@@ -168,8 +168,11 @@ def plan(
     reason next to the job it belongs to and fail the exit code, while the other
     jobs still get their answer.
 
-    A snapshot that dies *mid-scan* is the opposite case and stays non-fatal: a
-    target we failed to see is not removed, which is the safe direction.
+    A snapshot whose *listing* fails is not skipped: restic said it could not
+    read, and a plan missing that snapshot's rows is indistinguishable from a
+    clean repository. The first such failure stops the scan and is carried as
+    `query_error` with no partial plan, so `show` exits non-zero and `apply`
+    refuses rather than rewriting a subset.
     """
     raw = excludes.patterns_for_job(runner.job)
     parsed = patterns if patterns is not None else excludes.parse_patterns(raw)
@@ -186,27 +189,38 @@ def plan(
         return Plan(runner.job.name, root, excludes.ExclusionSet(), query_error=e)
 
     # One `find` reads every stored tree, streamed a snapshot at a time; `ls`
-    # is only a fallback for a snapshot it did not list. Ordering still comes
+    # is only a fallback for a snapshot it did not report. Ordering still comes
     # from `snaps`, so `targets` and the newest-snapshot check keep restic's
     # newest-first sequence.
     ids = [sid for snap in snaps if (sid := snap.get("id"))]
     stream = iter(runner.repo_listings(ids)) if ids else iter(())
 
-    def next_listed() -> tuple[str, list] | None:
-        """The next snapshot `find` reported, or None once it is exhausted.
+    def failed(error: Exception) -> Plan:
+        """Give up on this job, as unread rather than as empty.
 
-        A failure mid-stream is a warning, not an abort: the remaining
-        snapshots fall back to `ls`, so one bad batch cannot void the plan.
+        The partial rows are dropped, including the caller's detail set: a
+        table holding only the snapshots read before the failure would look
+        like a complete answer with holes in it.
         """
-        try:
-            return next(stream, None)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("%s: cannot list stored trees: %s", runner.job.name, e)
-            return None
+        if not isinstance(error, job.RepoQueryError):
+            error = job.RepoQueryError(runner.repo.path, None, str(error))
+        logger.error("%s: cannot list stored snapshots: %s", runner.job.name, error)
+        if detail_into is not None:
+            detail_into.entries.clear()
+            detail_into.per_snapshot.clear()
+            detail_into.per_snapshot_files.clear()
+        return Plan(
+            runner.job.name, root, excludes.ExclusionSet(), query_error=error
+        )
 
-    pending = next_listed()
     found = excludes.ExclusionSet()
     targets: list[str] = []
+    pending = None
+    if ids:
+        try:
+            pending = next(stream, None)
+        except Exception as e:  # noqa: BLE001
+            return failed(e)
     for snap in snaps:
         snapshot_id = snap.get("id")
         if not snapshot_id:
@@ -215,17 +229,15 @@ def plan(
         listing = None
         if pending is not None and pending[0] == snapshot_id:
             listing = pending[1]
-            pending = next_listed()
+            try:
+                pending = next(stream, None)
+            except Exception as e:  # noqa: BLE001
+                return failed(e)
         if listing is None:
             try:
                 listing = runner.repo_listing(snapshot_id)
-            # One unreadable snapshot must not void the rest of the plan; the
-            # listing failure is reported per snapshot.
             except Exception as e:  # noqa: BLE001
-                logger.error(
-                    "%s: cannot list snapshot %s: %s", runner.job.name, label, e
-                )
-                continue
+                return failed(e)
         excludes.collect_from_listing(
             listing, label, parsed, into=found,
             attribute_rules=True, detail_into=detail_into,

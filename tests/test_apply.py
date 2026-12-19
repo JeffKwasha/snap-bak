@@ -181,8 +181,9 @@ class TestPlan:
         assert runner.find_calls == [["id0", "id1", "id2", "id3"]]
         assert runner.ls_calls == [], "no per-snapshot fallback when find worked"
 
-    def test_a_failed_find_falls_back_to_per_snapshot_ls(self):
-        """[[R-EXCL-71]] A failed batch listing must not read as "nothing found"."""
+    def test_a_failed_find_is_reported_not_silently_empty(self):
+        """[[R-EXCL-71]] restic said it could not read; an empty plan would
+        claim it read everything and found nothing."""
         runner = FakeRunner(
             job=FakeJob(excludes=["cache"]),
             snapshots=_snapshots(3),
@@ -190,8 +191,10 @@ class TestPlan:
         )
         runner.find_error = OSError("find failed")
         p = apply.plan(runner)
-        assert p.snapshot_ids == ("id0", "id1", "id2")
-        assert runner.ls_calls == ["id0", "id1", "id2"]
+        assert p.snapshot_ids == ()
+        assert p.query_error is not None
+        assert p.found.entries == {}, "no partial table"
+        assert runner.ls_calls == [], "the first failure stops the scan"
 
     def test_a_snapshot_missing_from_find_falls_back_alone(self):
         """[[R-EXCL-71]] Only the missing snapshot pays for a fallback `ls`."""
@@ -205,9 +208,9 @@ class TestPlan:
         assert p.snapshot_ids == ("id0", "id1", "id2")
         assert runner.ls_calls == ["id1"]
 
-    def test_a_stream_that_dies_midway_falls_back_for_the_rest(self):
-        """The listing is consumed lazily, so its failure is not the plan's:
-        what already arrived is kept and the remainder goes to `ls`."""
+    def test_a_stream_that_dies_midway_fails_the_plan(self):
+        """[[R-EXCL-71]] A failure after some rows arrived is still a failure:
+        the partial rows are dropped rather than shown as the answer."""
         runner = FakeRunner(
             job=FakeJob(excludes=["cache"]),
             snapshots=_snapshots(3),
@@ -215,8 +218,10 @@ class TestPlan:
         )
         runner.find_fail_after = 1
         p = apply.plan(runner)
-        assert p.snapshot_ids == ("id0", "id1", "id2")
-        assert runner.ls_calls == ["id1", "id2"]
+        assert p.snapshot_ids == ()
+        assert p.query_error is not None
+        assert p.found.entries == {}
+        assert runner.ls_calls == []
 
     def test_targets_a_subset_when_only_some_snapshots_match(self):
         runner = FakeRunner(
@@ -256,15 +261,20 @@ class TestPlan:
         apply.plan(runner)
         assert runner.commands == []
 
-    def test_a_failed_listing_yields_fewer_targets_not_an_exception(self):
+    def test_a_failed_ls_fallback_is_reported_too(self):
+        """[[R-EXCL-71]] The retry can fail as well; that is still unread, not
+        empty, and it stops at the first failure rather than retrying on."""
         runner = FakeRunner(
             job=FakeJob(excludes=["cache"]),
-            snapshots=_snapshots(2),
-            listings={"id0": _cache_listing()},
+            snapshots=_snapshots(3),
+            listings={f"id{i}": _cache_listing() for i in range(3)},
         )
-        runner.find_error = OSError("find failed")
+        runner.omit_from_find = {"id0"}
         runner.listing_error = OSError("remote hung up")
-        assert apply.plan(runner).snapshot_ids == ()
+        p = apply.plan(runner)
+        assert p.snapshot_ids == ()
+        assert p.query_error is not None
+        assert runner.ls_calls == ["id0"], "one failed retry is enough"
 
 
 class TestExecute:

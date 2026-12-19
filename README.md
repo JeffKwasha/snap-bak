@@ -874,9 +874,9 @@ sudo -u snap-bak snap-bak show excludes --all --format csv > excludes.csv
 CSV columns: `job, root, scope, row, rule_or_path`, then `<source>_files` /
 `<source>_bytes` per source, then `total_files`, `total_bytes`. Bytes are raw
 integers, never abbreviated. `scope` is `rule`, `file`, `note` or `summary`;
-`row` is `detail`, `total`, `unique` or `note`. Two jobs rarely share a snapshot set, so
-the header is the union of every job's columns — one table a spreadsheet can
-load.
+`row` is `detail`, `total`, `unique` or `note`. Two jobs rarely share a
+snapshot set, so the header is the union of every job's columns — one table a
+spreadsheet can load.
 
 `--json` emits **one document** for the whole invocation — lint, every job,
 every source — because two JSON objects on stdout is not a JSON document:
