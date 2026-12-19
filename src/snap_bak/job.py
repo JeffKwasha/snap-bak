@@ -963,6 +963,67 @@ class Runner:
             return []
         return list(excludes.parse_ls_long(out.stdout or ""))
 
+    def repo_listings(
+        self, snapshot_ids: list[str]
+    ) -> dict[str, list[tuple[str, int, bool]]]:
+        """Every named snapshot's tree in one `restic find` invocation.
+
+        `restic ls` takes a single snapshot ID — a second positional argument is
+        a directory filter — so N snapshots cost N process starts, which is the
+        dominant cost when the repo is remote. `find` takes many `-s` IDs and
+        emits one JSON object per snapshot with the same `(path, size, type)`
+        data `ls --long` prints; `*` matches every path component, so nothing is
+        filtered before the job's own patterns are applied. Symlinks carry no
+        size in the JSON, which is the 0 bytes `ls --long` reports for them.
+
+        Returns `id -> rows`; a snapshot with no matches is absent. An empty map
+        means the command failed, which is the caller's cue to fall back to
+        `repo_listing()` per snapshot rather than report nothing found.
+        """
+        ids = list(snapshot_ids)
+        if not ids:
+            return {}
+        cmd = self._restic_cmd("find") + ["--json"]
+        for sid in ids:
+            cmd += ["-s", sid]
+        cmd.append("*")
+        # One invocation does the work of N `ls` calls, so its ceiling grows
+        # with N; without that a long list of snapshots would time out where
+        # the old per-snapshot loop did not. Cap the growth at five minutes.
+        timeout = min(config.REPO_CHECK_TIMEOUT * len(ids), 300)
+        try:
+            out = self.run_command(cmd, timeout=timeout)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            logger.error("Cannot list stored snapshots: %s", e)
+            return {}
+        try:
+            data = json.loads(out.stdout or "[]")
+        except ValueError as e:
+            logger.error("Cannot parse stored listing: %s", e)
+            return {}
+        if not isinstance(data, list):
+            logger.error("Cannot parse stored listing: expected a JSON list")
+            return {}
+        result: dict[str, list[tuple[str, int, bool]]] = {}
+        for snap_obj in data:
+            if not isinstance(snap_obj, dict):
+                continue
+            sid = snap_obj.get("snapshot")
+            if not sid:
+                continue
+            rows: list[tuple[str, int, bool]] = []
+            for match in snap_obj.get("matches", []):
+                path = match.get("path")
+                if not isinstance(path, str):
+                    continue
+                size = match.get("size")
+                rows.append(
+                    (path, size if isinstance(size, int) else 0,
+                     match.get("type") == "dir")
+                )
+            result[sid] = rows
+        return result
+
     def repo_ping(self) -> int | None:
         """`restic cat config`: None when the repo is readable, else its rc.
 

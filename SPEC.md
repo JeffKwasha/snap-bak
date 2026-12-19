@@ -652,7 +652,7 @@ survey, then copy the pattern into the job's `ignore_file` to make it real.
 | `--price` | the same walk, descending into matched directories | local; adds one stat per file beneath every rule |
 | `--reveal` / `--reveal-file` | the same walk, descending only into the revealed matches, listed | local; adds the revealed subtrees' stats |
 | `--snaps` | every local btrfs snapshot dir | local, one walk per snapshot |
-| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + `restic ls` per snapshot) |
+| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + one `restic find` for every tree) |
 | `--all` | every selector above | includes the network path |
 
 [[R-EXCL-31]] A selector adds a **column**, not a separate report: the same
@@ -822,6 +822,36 @@ without disturbing a number.
 the union of every job's source columns: two jobs rarely share a snapshot set,
 and a header per job is not a table any importer accepts. [[R-EXCL-68]] `--json`
 emits **one** document holding the lint results, every job and every source.
+
+### Reading stored trees, and what the totals mean
+
+[[R-EXCL-69]] `--repo` reads every stored tree in **one**
+`restic find --json -s <id>... '*'` invocation, not one `restic ls --long` per
+snapshot. `ls` accepts a single snapshot ID, so N snapshots cost N process
+starts — the dominant cost on a remote repo, where concurrency overlaps latency
+but does not remove the startup. Measured here with eight snapshots: eight `ls`
+calls took 5752 ms, one `find` 723 ms. `find` emits one JSON object per snapshot
+whose `matches` carry the same `(path, size, type)` data as `ls --long`, including
+directories, symlinks (size 0), hardlinks and paths with spaces; `*` matches every
+path component, so nothing is filtered out before our own patterns are applied.
+
+[[R-EXCL-70]] The single listing is keyed by snapshot id, so labels and `targets`
+still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] If that listing
+fails or omits a snapshot, the missing snapshot falls back to `restic ls --long`
+alone: one unreadable snapshot still cannot void the rest of the plan.
+
+[[R-EXCL-72]] A TOTAL is the sum of **apparent** bytes across its sources. Restic
+deduplicates by chunk and neither `ls` nor `find` carries chunk IDs, so an exact
+reclaimed figure is not available read-only; [[R-EXCL-56]]'s post-prune `stats`
+delta remains authoritative. A total is never presented as space that `prune`
+would reclaim.
+
+[[R-EXCL-73]] Beside TOTAL the report shows a clearly labelled **UNIQUE (est.)**
+figure that counts each `(path, size)` pair once across all sources. It estimates
+distinct excluded content, not reclaimed space: two different paths holding
+identical bytes, or a file that changed without changing size, are not resolved.
+It costs no extra I/O — path and size are already in every listing — and is never
+presented as exact.
 
 ### `apply excludes`
 

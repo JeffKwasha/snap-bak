@@ -213,6 +213,26 @@ both tried and neither helps: 2.7s and 0.72s respectively either way. The 0.7s
 is Go runtime and repo-config startup on this CPU, so the only lever is fewer
 invocations or more cores.
 
+### One command instead of one `ls` per snapshot
+
+`apply.plan()` used to run `restic ls --long` once per snapshot. `restic ls`
+accepts only one snapshot ID — a second positional argument is a directory
+filter — so nine snapshots meant nine process starts. `restic find` accepts
+many `-s` IDs and emits one JSON object per snapshot with the same
+`(path, size, type)` data, including directories and symlinks at size 0; a
+`*` pattern matches every path component.
+
+Measured on this host, eight snapshots of one tree:
+
+| Command | Wall time |
+|---------|----------:|
+| 8 × `restic ls --long <id>` | 5752 ms |
+| 1 × `restic find --json -s <id>... '*'` | 723 ms |
+
+The saving is process startup, not tree walking, so it holds whether the repo
+is local or remote. A failed or partial `find` falls back to per-snapshot `ls`,
+keeping the failure isolation the planner needs.
+
 **Sharing a backed-up repository per test file was considered and not done.**
 It would remove the 36 `backup` calls (~26s), landing at ~70s serial — still
 over the one-minute bar, because `snapshots` and `ls` calls made by the code

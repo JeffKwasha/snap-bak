@@ -17,7 +17,8 @@ thing that acts on a plan. A *mode* is what you do with the result:
 so the dry-run a user approves cannot drift from the run that follows.
 
 Runner is used only through this surface: `job`, `repo`, `tag`, `mount_point`,
-`dry_run`, `window`, `repo_snapshots()`, `repo_listing(id)`, `run_command()`.
+`dry_run`, `window`, `repo_snapshots()`, `repo_listings(ids)`,
+`repo_listing(id)` (fallback), `run_command()`.
 """
 
 from __future__ import annotations
@@ -184,6 +185,16 @@ def plan(
     except job.RepoQueryError as e:
         return Plan(runner.job.name, root, excludes.ExclusionSet(), query_error=e)
 
+    # One `find` reads every tree; `ls` is only a fallback for a snapshot it
+    # could not list. Ordering still comes from `snaps`, so `targets` and the
+    # newest-snapshot check keep restic's newest-first sequence.
+    try:
+        listings = runner.repo_listings(
+            [sid for snap in snaps if (sid := snap.get("id"))]
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("%s: cannot list stored trees: %s", runner.job.name, e)
+        listings = {}
     found = excludes.ExclusionSet()
     targets: list[str] = []
     for snap in snaps:
@@ -191,13 +202,17 @@ def plan(
         if not snapshot_id:
             continue
         label = snap.get("short_id") or snapshot_id[:8]
-        try:
-            listing = runner.repo_listing(snapshot_id)
-        # One unreadable snapshot must not void the rest of the plan; the
-        # listing failure is reported per snapshot.
-        except Exception as e:  # noqa: BLE001
-            logger.error("%s: cannot list snapshot %s: %s", runner.job.name, label, e)
-            continue
+        listing = listings.get(snapshot_id)
+        if listing is None:
+            try:
+                listing = runner.repo_listing(snapshot_id)
+            # One unreadable snapshot must not void the rest of the plan; the
+            # listing failure is reported per snapshot.
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    "%s: cannot list snapshot %s: %s", runner.job.name, label, e
+                )
+                continue
         excludes.collect_from_listing(
             listing, label, parsed, into=found,
             attribute_rules=True, detail_into=detail_into,

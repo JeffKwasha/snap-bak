@@ -829,6 +829,12 @@ a regular file, a symlink, or a hardlink.
   reports every hardlinked path at full size. The figure overstates what
   `prune` reclaims by exactly the shared blocks.
 
+A TOTAL sums apparent bytes across sources: the same file in nine snapshots is
+counted nine times, because restic deduplicates by chunk and a stored listing
+carries no chunk IDs. Only a post-prune `stats` delta gives the exact reclaimed
+figure. Alongside TOTAL, **UNIQUE (est.)** counts each `(path, size)` once — a
+cheap estimate of distinct excluded content, not of space reclaimed.
+
 #### `-v` adds the file sheet
 
 ```

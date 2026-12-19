@@ -74,11 +74,25 @@ class FakeRunner:
         self.run_error: Exception | None = None
         self.ping_error: Exception | None = None
         self.listing_error: Exception | None = None
+        self.find_error: Exception | None = None
+        self.omit_from_find: set[str] = set()
+        self.find_calls: list[list[str]] = []
+        self.ls_calls: list[str] = []
 
     def repo_snapshots(self):
         return list(self._snapshots)
 
+    def repo_listings(self, ids):
+        self.find_calls.append(list(ids))
+        if self.find_error:
+            raise self.find_error
+        return {
+            sid: list(self._listings.get(sid, []))
+            for sid in ids if sid not in self.omit_from_find
+        }
+
     def repo_listing(self, snapshot_id):
+        self.ls_calls.append(snapshot_id)
         if self.listing_error:
             raise self.listing_error
         return list(self._listings.get(snapshot_id, []))
@@ -146,6 +160,45 @@ class TestPlan:
         )
         assert apply.plan(runner).snapshot_ids == ("id0", "id1", "id2")
 
+    def test_one_find_call_lists_every_snapshot(self):
+        """[[R-EXCL-69]] [[R-EXCL-70]] `restic ls` takes one snapshot ID, so N
+        snapshots cost N process starts. `find` takes all of them in one command;
+        the tests below pin the fallbacks that keep that optimisation from
+        costing correctness."""
+        runner = FakeRunner(
+            job=FakeJob(excludes=["cache"]),
+            snapshots=_snapshots(4),
+            listings={f"id{i}": _cache_listing() for i in range(4)},
+        )
+        p = apply.plan(runner)
+        assert p.snapshot_ids == ("id0", "id1", "id2", "id3")
+        assert runner.find_calls == [["id0", "id1", "id2", "id3"]]
+        assert runner.ls_calls == [], "no per-snapshot fallback when find worked"
+
+    def test_a_failed_find_falls_back_to_per_snapshot_ls(self):
+        """[[R-EXCL-71]] A failed batch listing must not read as "nothing found"."""
+        runner = FakeRunner(
+            job=FakeJob(excludes=["cache"]),
+            snapshots=_snapshots(3),
+            listings={f"id{i}": _cache_listing() for i in range(3)},
+        )
+        runner.find_error = OSError("find failed")
+        p = apply.plan(runner)
+        assert p.snapshot_ids == ("id0", "id1", "id2")
+        assert runner.ls_calls == ["id0", "id1", "id2"]
+
+    def test_a_snapshot_missing_from_find_falls_back_alone(self):
+        """[[R-EXCL-71]] Only the missing snapshot pays for a fallback `ls`."""
+        runner = FakeRunner(
+            job=FakeJob(excludes=["cache"]),
+            snapshots=_snapshots(3),
+            listings={f"id{i}": _cache_listing() for i in range(3)},
+        )
+        runner.omit_from_find = {"id1"}
+        p = apply.plan(runner)
+        assert p.snapshot_ids == ("id0", "id1", "id2")
+        assert runner.ls_calls == ["id1"]
+
     def test_targets_a_subset_when_only_some_snapshots_match(self):
         runner = FakeRunner(
             job=FakeJob(excludes=["cache"]),
@@ -190,6 +243,7 @@ class TestPlan:
             snapshots=_snapshots(2),
             listings={"id0": _cache_listing()},
         )
+        runner.find_error = OSError("find failed")
         runner.listing_error = OSError("remote hung up")
         assert apply.plan(runner).snapshot_ids == ()
 

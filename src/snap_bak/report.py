@@ -51,6 +51,9 @@ _UNITS = "KMGTP"
 # Beyond this a label is folded onto extra lines rather than allowed to push the
 # numbers off screen: the numbers are the report, the label is a label.
 _MAX_LABEL = 60
+# Distinct (path, size) pairs counted once across sources. An estimate, not the
+# space prune reclaims: restic deduplicates by chunk, which a listing lacks.
+UNIQUE_LABEL = "UNIQUE (est.)"
 
 
 def human_bytes(n: int) -> str:
@@ -152,6 +155,11 @@ class Sheet:
     detail: list[Row] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     truncated: int = 0
+    # Distinct (path, size) pairs, counted once across every source. Cheap:
+    # both fields are already in each listing; careful: an estimate, never a
+    # claim about the bytes prune would actually reclaim.
+    unique_files: int = 0
+    unique_bytes: int = 0
 
     def totals(self, detail: bool = False) -> Row:
         """The footer: every rule's files and bytes, summed per column.
@@ -280,8 +288,30 @@ def build(
         truncated = len(detail) - limit
         detail = detail[:limit]
 
+    # One row per distinct (path, size), counted once however many sources hold
+    # it. A file whose size changed between snapshots is two rows: restic would
+    # store both versions. Nothing here needs a second walk or restic call.
+    seen: dict[tuple[str, int], int] = {}
+    for _kind, found in sources:
+        for label, paths in found.per_snapshot.items():
+            counts = found.per_snapshot_files.get(label, {})
+            for path, nbytes in paths.items():
+                key = (path, nbytes)
+                seen[key] = max(seen.get(key, 0), counts.get(path, 0))
+    unique_files = sum(seen.values())
+    unique_bytes = sum(size for _path, size in seen)
+
+    notes: list[str] = []
+    if len(columns) > 1:
+        notes.append(
+            "TOTAL sums apparent bytes per source without deduplication; "
+            "UNIQUE (est.) counts each (path, size) once. Neither is the "
+            "space prune reclaims — restic deduplicates by chunk."
+        )
     return Sheet(job=job, root=root, columns=columns, rows=rows,
-                 detail=detail, truncated=truncated)
+                 detail=detail, truncated=truncated,
+                 unique_files=unique_files, unique_bytes=unique_bytes,
+                 notes=notes)
 
 
 def _ordered_labels(found: excludes.ExclusionSet) -> list[str]:
@@ -398,6 +428,12 @@ def _rule_table(sheet: Sheet, shown: list[Column]) -> Table:
             *(_cell(row, column) for column in shown),
             row.display,
         )
+    table.add_row(
+        compact_bytes(sheet.unique_files),
+        compact_bytes(sheet.unique_bytes),
+        *([""] * len(shown)),
+        UNIQUE_LABEL,
+    )
     return table
 
 
@@ -418,6 +454,11 @@ def _file_table(sheet: Sheet, shown: list[Column]) -> Table:
             *(compact_bytes(row.cells.get(c.label, (0, 0))[1]) for c in shown),
             row.display,
         )
+    table.add_row(
+        compact_bytes(sheet.unique_bytes),
+        *([""] * len(shown)),
+        UNIQUE_LABEL,
+    )
     return table
 
 
@@ -539,6 +580,11 @@ def _md_table(sheet: Sheet, detail: bool) -> list[str]:
         cells.append(_num(row.total_files, total_rough))
         cells.append(_num(row.total_bytes, total_rough))
         lines.append("| " + " | ".join(cells) + " |")
+    cells = [f"`{UNIQUE_LABEL}`"]
+    for _column in sheet.columns:
+        cells += ["", ""]
+    cells += [compact_bytes(sheet.unique_files), compact_bytes(sheet.unique_bytes)]
+    lines.append("| " + " | ".join(cells) + " |")
     return lines
 
 
@@ -597,6 +643,12 @@ def _csv(sheets: list[Sheet]) -> str:
                         None if rough == "?" else nbytes
                     )
                 writer.writerow(record)
+            writer.writerow(
+                {"job": sheet.job, "root": sheet.root, "scope": scope,
+                 "row": "unique", "rule_or_path": UNIQUE_LABEL,
+                 "total_files": sheet.unique_files,
+                 "total_bytes": sheet.unique_bytes}
+            )
         for note in sheet.notes:
             writer.writerow(
                 {"job": sheet.job, "scope": "note", "row": "note",
@@ -629,6 +681,8 @@ def _totals_json(sheet: Sheet) -> dict:
         "rules": len(sheet.rows),
         "files": total.total_files,
         "bytes": total.total_bytes,
+        "unique_files": sheet.unique_files,
+        "unique_bytes": sheet.unique_bytes,
     }
     if total.rough:
         headings = {c.label: c.heading for c in sheet.columns}
