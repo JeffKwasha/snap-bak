@@ -652,7 +652,7 @@ survey, then copy the pattern into the job's `ignore_file` to make it real.
 | `--price` | the same walk, descending into matched directories | local; adds one stat per file beneath every rule |
 | `--reveal` / `--reveal-file` | the same walk, descending only into the revealed matches, listed | local; adds the revealed subtrees' stats |
 | `--snaps` | every local btrfs snapshot dir | local, one walk per snapshot |
-| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + one `restic find` for every tree) |
+| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + one `restic find` per batch of snapshots) |
 | `--all` | every selector above | includes the network path |
 
 [[R-EXCL-31]] A selector adds a **column**, not a separate report: the same
@@ -844,9 +844,8 @@ the whole repository is never held at once.
 [[R-EXCL-70]] Listings are yielded in the id order the caller gave, so labels
 and `targets` still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] A
 snapshot `find` did not report (a failed batch, or a snapshot with no matches at
-all) falls back to `restic ls --long` alone: one unreadable snapshot still cannot
-void the rest of the plan, and failure stays distinguishable from "not looked
-at".
+all) is retried with `restic ls --long` rather than assumed empty: one
+unreadable snapshot still cannot void the rest of the plan.
 
 [[R-EXCL-72]] A TOTAL is the sum of **apparent** bytes across its sources. Restic
 deduplicates by chunk and neither `ls` nor `find` carries chunk IDs, so an exact

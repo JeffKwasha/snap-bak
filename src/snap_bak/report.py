@@ -655,11 +655,14 @@ def _csv(sheets: list[Sheet]) -> str:
                 writer.writerow(record)
         # Once per sheet, not once per scope: the estimate is sheet-wide, and a
         # per-scope copy would be double-counted by anything summing the rows.
+        # An unpriced estimate writes empty, the same convention as a `?` cell:
+        # `0` would claim "scanned and priced, nothing there".
+        unique_rough = sheet.unique_rough
         writer.writerow(
             {"job": sheet.job, "root": sheet.root, "scope": "summary",
              "row": "unique", "rule_or_path": UNIQUE_LABEL,
-             "total_files": sheet.unique_files,
-             "total_bytes": sheet.unique_bytes}
+             "total_files": None if unique_rough == "?" else sheet.unique_files,
+             "total_bytes": None if unique_rough == "?" else sheet.unique_bytes}
         )
         for note in sheet.notes:
             writer.writerow(

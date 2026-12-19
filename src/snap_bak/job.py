@@ -1021,6 +1021,10 @@ class Runner:
             except ValueError as e:
                 logger.warning("Cannot parse stored listing: %s", e)
                 continue
+            # The raw text is not needed once parsed, and it is the largest
+            # copy: dropping it here is what makes "bounded by a batch" true
+            # while the rows are yielded.
+            out = None
             if not isinstance(data, list):
                 logger.warning("Cannot parse stored listing: expected a JSON array")
                 continue
@@ -1033,7 +1037,11 @@ class Runner:
                     continue
                 matches = snap_obj.get("matches")
                 if not isinstance(matches, list):
-                    matches = []
+                    # A shape restic does not emit. Yielding an empty listing
+                    # would let plan() read it as "scanned, nothing found", so
+                    # leave the snapshot unreported and let it fall back to
+                    # `ls` instead.
+                    continue
                 rows: list[tuple[str, int, bool]] = []
                 for match in matches:
                     if not isinstance(match, dict):
@@ -1047,6 +1055,10 @@ class Runner:
                          match.get("type") == "dir")
                     )
                 by_id[sid] = rows
+            # The parsed document is no longer needed: `rows` holds every
+            # value the caller uses, so the match dicts can be freed now
+            # rather than when the batch's last row is consumed.
+            data = None
             # Requested order, not the JSON order: restic lists newest-first,
             # and a caller pairing this against its own id list needs a stable
             # sequence.

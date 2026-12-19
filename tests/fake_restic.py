@@ -37,9 +37,11 @@ def answer(subcommand: str, argv: list[str], data: dict) -> str:
     if subcommand == "ls":
         return "\n".join(data.get("listing", []))
     if subcommand == "find":
-        # The scenario supplies which snapshots exist and their match objects;
-        # a snapshot absent from it is absent from the answer, as a real
-        # `find` omits one with no matches.
+        # The scenario supplies which snapshots exist and their match objects.
+        # A snapshot absent from it, or with no matches, is absent from the
+        # answer, as a real `find` omits one. Emitted in reverse of the
+        # requested order on purpose: restic's own order is not the caller's,
+        # so a caller that needs a stable sequence must reorder.
         wanted = [
             argv[i + 1] for i, arg in enumerate(argv)
             if arg == "-s" and i + 1 < len(argv)
@@ -48,7 +50,7 @@ def answer(subcommand: str, argv: list[str], data: dict) -> str:
         return json.dumps(
             [
                 {"snapshot": sid, "matches": by_id[sid]}
-                for sid in wanted if sid in by_id
+                for sid in reversed(wanted) if by_id.get(sid)
             ]
         )
     if subcommand == "backup":

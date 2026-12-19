@@ -613,24 +613,27 @@ class TestFakeResticHarness:
                 {"path": "/bak/Test/keep.txt", "type": "file", "size": 4},
                 {"path": "/bak/Test/link", "type": "symlink"},
             ],
-            "b" * 64: [],
+            "b" * 64: [{"path": "/bak/Test/b.txt", "type": "file", "size": 1}],
+            "c" * 64: [],
         })
         rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
         runner = job_mod.Runner(rj)
 
-        got = dict(runner.repo_listings(["b" * 64, "a" * 64]))
+        # The fake emits in reverse of the requested order, and omits the empty
+        # tree, both as restic does.
+        got = dict(runner.repo_listings(["c" * 64, "b" * 64, "a" * 64]))
 
-        assert got == {
-            "a" * 64: [
-                ("/bak/Test", 0, True),
-                ("/bak/Test/keep.txt", 4, False),
-                ("/bak/Test/link", 0, False),
-            ],
-            "b" * 64: [],
-        }, "requested order, dirs/symlinks at 0, an empty tree kept as empty"
+        assert list(got) == ["b" * 64, "a" * 64], (
+            "requested order, and a snapshot find omitted is not reported"
+        )
+        assert got["a" * 64] == [
+            ("/bak/Test", 0, True),
+            ("/bak/Test/keep.txt", 4, False),
+            ("/bak/Test/link", 0, False),
+        ], "dirs/symlinks at 0"
         find = [r for r in fake.records() if r["argv"][3] == "find"]
         assert len(find) == 1
-        assert find[0]["argv"].count("-s") == 2
+        assert find[0]["argv"].count("-s") == 3
         assert find[0]["argv"][-1] == "*", "nothing filtered before our patterns"
 
     def test_bulk_listing_batches_a_long_id_list(
@@ -639,8 +642,10 @@ class TestFakeResticHarness:
         """One find for a handful, several for many: peak memory stays bounded
         by a batch, and startup is still amortised."""
         fake = install_fake_restic(tmp_path, monkeypatch)
-        ids = [f"{i:064x}" for i in range(1, 10)]
-        fake.scenario(find={sid: [] for sid in ids})
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        fake.scenario(find={
+            sid: [{"path": f"/bak/{sid}", "type": "dir"}] for sid in ids
+        })
         rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
         runner = job_mod.Runner(rj)
 
@@ -648,8 +653,10 @@ class TestFakeResticHarness:
 
         assert list(got) == ids
         find = [r for r in fake.records() if r["argv"][3] == "find"]
-        assert len(find) == 2, "nine ids at a batch of eight"
-        assert [r["argv"].count("-s") for r in find] == [8, 1]
+        assert len(find) == 2, "one batch of _FIND_BATCH, plus the remainder"
+        assert [r["argv"].count("-s") for r in find] == [
+            Runner._FIND_BATCH, len(ids) - Runner._FIND_BATCH,
+        ]
 
     def test_bulk_listing_survives_malformed_json_shapes(
         self, monkeypatch, tmp_path
@@ -673,8 +680,9 @@ class TestFakeResticHarness:
                 cmd, 0, json.dumps(shapes), ""
             ),
         )
+        # A snapshot whose `matches` is not a list is left unreported, so the
+        # caller retries it with `ls` instead of reading it as empty.
         assert dict(runner.repo_listings(["a" * 64, "b" * 64])) == {
-            "a" * 64: [],
             "b" * 64: [("/bak/x", 0, True), ("/bak/odd-size", 0, False)],
         }
 
@@ -718,8 +726,13 @@ class TestFakeResticHarness:
             return subprocess.CompletedProcess(cmd, 0, "[]", "")
 
         monkeypatch.setattr(runner, "run_command", record)
-        list(runner.repo_listings(["a" * 64, "b" * 64]))
-        assert timeouts == [2 * config.REPO_CHECK_TIMEOUT]
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        list(runner.repo_listings(ids))
+        # Per batch, not per call: the formula must follow the batch length.
+        assert timeouts == [
+            config.REPO_CHECK_TIMEOUT * Runner._FIND_BATCH,
+            config.REPO_CHECK_TIMEOUT * (len(ids) - Runner._FIND_BATCH),
+        ]
 
 
 class TestLogSummary:

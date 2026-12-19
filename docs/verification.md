@@ -73,10 +73,11 @@ The saving is process startup, not tree walking, so it holds whether the repo
 is local or remote.
 
 `find` output is parsed in batches (`Runner._FIND_BATCH`, 8 snapshots) and
-yielded one snapshot at a time: a whole-repo `find` would hold every node of
-every snapshot as parsed JSON at once, several times the old per-snapshot peak.
-A failed or partial batch falls back to per-snapshot `ls`, keeping the failure
-isolation the planner needs.
+yielded one snapshot at a time, with the raw text and parsed document dropped
+before the rows are yielded: a whole-repo `find` would hold every node of every
+snapshot at once, while a batch holds at most eight snapshots' worth and the
+caller drops each as it is consumed. A failed or partial batch falls back to
+per-snapshot `ls`, keeping the failure isolation the planner needs.
 
 ### External tooling evaluated and rejected
 

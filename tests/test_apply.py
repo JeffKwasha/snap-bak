@@ -75,6 +75,7 @@ class FakeRunner:
         self.ping_error: Exception | None = None
         self.listing_error: Exception | None = None
         self.find_error: Exception | None = None
+        self.find_fail_after: int | None = None
         self.omit_from_find: set[str] = set()
         self.find_calls: list[list[str]] = []
         self.ls_calls: list[str] = []
@@ -88,9 +89,13 @@ class FakeRunner:
         self.find_calls.append(list(ids))
         if self.find_error:
             raise self.find_error
+        yielded = 0
         for sid in ids:
             if sid not in self.omit_from_find:
+                if self.find_fail_after is not None and yielded >= self.find_fail_after:
+                    raise OSError("stream died")
                 yield sid, list(self._listings.get(sid, []))
+                yielded += 1
 
     def repo_listing(self, snapshot_id):
         self.ls_calls.append(snapshot_id)
@@ -199,6 +204,19 @@ class TestPlan:
         p = apply.plan(runner)
         assert p.snapshot_ids == ("id0", "id1", "id2")
         assert runner.ls_calls == ["id1"]
+
+    def test_a_stream_that_dies_midway_falls_back_for_the_rest(self):
+        """The listing is consumed lazily, so its failure is not the plan's:
+        what already arrived is kept and the remainder goes to `ls`."""
+        runner = FakeRunner(
+            job=FakeJob(excludes=["cache"]),
+            snapshots=_snapshots(3),
+            listings={f"id{i}": _cache_listing() for i in range(3)},
+        )
+        runner.find_fail_after = 1
+        p = apply.plan(runner)
+        assert p.snapshot_ids == ("id0", "id1", "id2")
+        assert runner.ls_calls == ["id1", "id2"]
 
     def test_targets_a_subset_when_only_some_snapshots_match(self):
         runner = FakeRunner(
