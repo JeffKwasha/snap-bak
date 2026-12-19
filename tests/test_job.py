@@ -686,6 +686,49 @@ class TestFakeResticHarness:
             "b" * 64: [("/bak/x", 0, True), ("/bak/odd-size", 0, False)],
         }
 
+    def test_bulk_listing_keeps_an_explicitly_empty_tree(
+        self, monkeypatch, tmp_path
+    ):
+        """An object with `matches: []` is a reported, empty tree, not a miss:
+        restic normally omits those, but the parser must not confuse the two."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        monkeypatch.setattr(
+            runner, "run_command",
+            lambda cmd, timeout=None: subprocess.CompletedProcess(
+                cmd, 0, json.dumps([{"snapshot": "a" * 64, "matches": []}]), ""
+            ),
+        )
+        assert dict(runner.repo_listings(["a" * 64])) == {"a" * 64: []}
+
+    def test_bulk_listing_continues_after_a_failed_batch(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """A dead batch yields nothing for its ids; later batches still run."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        calls = []
+
+        def flaky(cmd, timeout=None):
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                json.dumps([{
+                    "snapshot": ids[Runner._FIND_BATCH],
+                    "matches": [{"path": "/bak/x", "type": "dir"}],
+                }]),
+                "",
+            )
+
+        monkeypatch.setattr(runner, "run_command", flaky)
+        assert dict(runner.repo_listings(ids)) == {
+            ids[Runner._FIND_BATCH]: [("/bak/x", 0, True)],
+        }
+        assert len(calls) == 2
+
     @pytest.mark.parametrize("stdout", ["not json", '{"snapshot": "x"}'])
     def test_bulk_listing_yields_nothing_for_unusable_output(
         self, monkeypatch, tmp_path, stdout

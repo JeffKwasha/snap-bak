@@ -268,6 +268,10 @@ def test_unique_estimate_carries_the_same_caveat_as_the_total():
     assert "?" in unique
     body = json.loads(report.render([sheet], as_json=True))
     assert body["jobs"][0]["totals"]["unique_estimate"]["rough"] == "?"
+    # CSV's convention for unknown is an empty cell, never a definite 0.
+    rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
+    unique_csv = next(r for r in rows if r["row"] == "unique")
+    assert unique_csv["total_files"] == "" and unique_csv["total_bytes"] == ""
 
 
 # --- the file sheet -------------------------------------------------------

@@ -874,7 +874,7 @@ sudo -u snap-bak snap-bak show excludes --all --format csv > excludes.csv
 CSV columns: `job, root, scope, row, rule_or_path`, then `<source>_files` /
 `<source>_bytes` per source, then `total_files`, `total_bytes`. Bytes are raw
 integers, never abbreviated. `scope` is `rule`, `file`, `note` or `summary`;
-`row` is `detail`, `total` or `unique`. Two jobs rarely share a snapshot set, so
+`row` is `detail`, `total`, `unique` or `note`. Two jobs rarely share a snapshot set, so
 the header is the union of every job's columns — one table a spreadsheet can
 load.
 

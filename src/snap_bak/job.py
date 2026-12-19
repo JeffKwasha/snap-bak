@@ -613,6 +613,46 @@ def half_window_remaining(rj) -> bool:
     return length - elapsed >= length / 2
 
 
+def _find_rows(
+    data: list,
+) -> dict[str, list[tuple[str, int, bool]]]:
+    """`restic find --json`'s array as `snapshot id -> (path, size, is_dir)`.
+
+    A helper rather than an inline loop so its locals die on return: the last
+    snapshot object, its matches list and the last match dict would otherwise
+    stay referenced while the caller yields the batch's rows.
+
+    Directories and symlinks omit `size`, which is 0 bytes; a non-integer size
+    is treated the same way rather than guessed at. A snapshot whose `matches`
+    is not a list is left out entirely: yielding an empty listing would let the
+    caller read a malformed answer as "scanned, nothing found".
+    """
+    by_id: dict[str, list[tuple[str, int, bool]]] = {}
+    for snap_obj in data:
+        if not isinstance(snap_obj, dict):
+            continue
+        sid = snap_obj.get("snapshot")
+        if not isinstance(sid, str):
+            continue
+        matches = snap_obj.get("matches")
+        if not isinstance(matches, list):
+            continue
+        rows: list[tuple[str, int, bool]] = []
+        for match in matches:
+            if not isinstance(match, dict):
+                continue
+            path = match.get("path")
+            if not isinstance(path, str):
+                continue
+            size = match.get("size")
+            rows.append(
+                (path, size if isinstance(size, int) else 0,
+                 match.get("type") == "dir")
+            )
+        by_id[sid] = rows
+    return by_id
+
+
 class Runner:
     """Executes one resolved Job: backups, retention, and (opt-in) applies."""
 
@@ -994,9 +1034,10 @@ class Runner:
 
         Yields `(id, rows)` in the order the ids were given, for the snapshots
         `find` reported. A snapshot with no matches at all may be absent, and
-        a failed batch yields nothing for its ids: the caller falls back to
-        `repo_listing()` for whatever was not listed, so failure and an empty
-        tree both stay distinguishable from "not looked at".
+        a failed batch yields nothing for its ids: the caller retries whatever
+        was not listed with `repo_listing()`, so a bulk failure never reads as
+        "nothing found". If that retry fails too, `repo_listing()`'s own
+        contract applies: logged, and empty.
         """
         ids = list(snapshot_ids)
         for start in range(0, len(ids), self._FIND_BATCH):
@@ -1028,33 +1069,7 @@ class Runner:
             if not isinstance(data, list):
                 logger.warning("Cannot parse stored listing: expected a JSON array")
                 continue
-            by_id: dict[str, list[tuple[str, int, bool]]] = {}
-            for snap_obj in data:
-                if not isinstance(snap_obj, dict):
-                    continue
-                sid = snap_obj.get("snapshot")
-                if not isinstance(sid, str):
-                    continue
-                matches = snap_obj.get("matches")
-                if not isinstance(matches, list):
-                    # A shape restic does not emit. Yielding an empty listing
-                    # would let plan() read it as "scanned, nothing found", so
-                    # leave the snapshot unreported and let it fall back to
-                    # `ls` instead.
-                    continue
-                rows: list[tuple[str, int, bool]] = []
-                for match in matches:
-                    if not isinstance(match, dict):
-                        continue
-                    path = match.get("path")
-                    if not isinstance(path, str):
-                        continue
-                    size = match.get("size")
-                    rows.append(
-                        (path, size if isinstance(size, int) else 0,
-                         match.get("type") == "dir")
-                    )
-                by_id[sid] = rows
+            by_id = _find_rows(data)
             # The parsed document is no longer needed: `rows` holds every
             # value the caller uses, so the match dicts can be freed now
             # rather than when the batch's last row is consumed.
