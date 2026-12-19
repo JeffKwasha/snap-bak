@@ -50,23 +50,52 @@ directories, saving IO on the repository.
 tree load), so N pruned calls lose to one full listing at any N above two. On a
 remote backend the fixed cost is a network round trip. Not implemented.
 
+### One `find` instead of one `ls` per snapshot
+
+The same fixed cost argues against the *other* split: `restic ls` accepts only
+one snapshot ID (a second positional argument is a directory filter), so N
+stored snapshots meant N process starts. `restic find` accepts many `-s` IDs
+and emits a JSON array holding one object per reported snapshot, with the same
+`(path, size, type)` data as `ls --long` (directories and symlinks omit
+`size`, i.e. 0 bytes; hardlinks appear once per path; spaces and non-ASCII
+names are plain strings). A `*` pattern matches every path component, so the
+full tree is emitted and snap-bak's own matcher stays the only thing deciding
+what is excluded.
+
+Measured on this host, eight snapshots of one tree:
+
+| Command | Wall time |
+|---------|----------:|
+| 8 × `restic ls --long <id>` | 5752 ms |
+| 1 × `restic find --json -s <id>... '*'` | 723 ms |
+
+The saving is process startup, not tree walking, so it holds whether the repo
+is local or remote.
+
+`find` output is parsed in batches (`Runner._FIND_BATCH`, 8 snapshots) and
+yielded one snapshot at a time: a whole-repo `find` would hold every node of
+every snapshot as parsed JSON at once, several times the old per-snapshot peak.
+A failed or partial batch falls back to per-snapshot `ls`, keeping the failure
+isolation the planner needs.
+
 ### External tooling evaluated and rejected
 
 - `restic backup --dry-run --json` reports only what it **kept** (`unchanged` /
   `modified` actions); excluded paths are never emitted. Cannot answer "what
   would these rules exclude".
-- `find` translation of restic patterns is not viable: `!` negation has no
-  `find` equivalent, and `**` semantics differ. `find` itself is ~4x faster than
-  the Python walk, so this is a real loss of headroom, but it cannot be had.
+- Translating restic patterns into `find` patterns is not viable: `!` negation
+  has no `find` equivalent, and `**` semantics differ. `find` is still used as a
+  raw listing (`'*'`), with the ported matcher deciding locally — see *One
+  `find` instead of one `ls` per snapshot*.
 - Multiprocessing: not pursued. Single-threaded walk is 4.7s on 80k files with a
   realistic pattern set, and `os.scandir` releases the GIL.
 
 ### Duplicate `apply.plan()` in the queued phase
 
 `warns_on_newest(apply.plan(runner))` planned, then the task handler planned
-again: two `restic ls --long` per stored snapshot per job. Now 4 restic calls
-per job where there were 6, with `Plan` carrying the newest snapshot id so the
-check does not re-list the repository.
+again: the stored trees were read twice per job. Now one plan is built and
+handed to the handler, and `Plan` carries the newest snapshot id so the check
+does not re-list the repository.
 
 ### Exclude semantics: undocumented upstream (restic 0.19.1)
 
@@ -212,26 +241,6 @@ essentially all subprocess wait.
 both tried and neither helps: 2.7s and 0.72s respectively either way. The 0.7s
 is Go runtime and repo-config startup on this CPU, so the only lever is fewer
 invocations or more cores.
-
-### One command instead of one `ls` per snapshot
-
-`apply.plan()` used to run `restic ls --long` once per snapshot. `restic ls`
-accepts only one snapshot ID — a second positional argument is a directory
-filter — so nine snapshots meant nine process starts. `restic find` accepts
-many `-s` IDs and emits one JSON object per snapshot with the same
-`(path, size, type)` data, including directories and symlinks at size 0; a
-`*` pattern matches every path component.
-
-Measured on this host, eight snapshots of one tree:
-
-| Command | Wall time |
-|---------|----------:|
-| 8 × `restic ls --long <id>` | 5752 ms |
-| 1 × `restic find --json -s <id>... '*'` | 723 ms |
-
-The saving is process startup, not tree walking, so it holds whether the repo
-is local or remote. A failed or partial `find` falls back to per-snapshot `ls`,
-keeping the failure isolation the planner needs.
 
 **Sharing a backed-up repository per test file was considered and not done.**
 It would remove the 36 `backup` calls (~26s), landing at ~70s serial — still

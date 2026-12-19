@@ -161,6 +161,16 @@ class Sheet:
     unique_files: int = 0
     unique_bytes: int = 0
 
+    @property
+    def unique_rough(self) -> str | None:
+        """The caveat the UNIQUE figure shares with the TOTAL row.
+
+        The estimate is built from the same rows, so an unpriced or partly
+        priced total makes it at least as rough: a definite `0` beside `?`
+        would claim knowledge the walk never had.
+        """
+        return _total_rough(self.totals())
+
     def totals(self, detail: bool = False) -> Row:
         """The footer: every rule's files and bytes, summed per column.
 
@@ -304,9 +314,11 @@ def build(
     notes: list[str] = []
     if len(columns) > 1:
         notes.append(
-            "TOTAL sums apparent bytes per source without deduplication; "
-            "UNIQUE (est.) counts each (path, size) once. Neither is the "
-            "space prune reclaims — restic deduplicates by chunk."
+            "TOTAL sums apparent bytes per source without deduplication. "
+            "UNIQUE (est.) counts each (path, size) once across sources; a "
+            "matched directory is one row at its subtree total, so it is a "
+            "heuristic, not a bound. Neither is the space prune reclaims: "
+            "restic deduplicates by chunk."
         )
     return Sheet(job=job, root=root, columns=columns, rows=rows,
                  detail=detail, truncated=truncated,
@@ -428,9 +440,10 @@ def _rule_table(sheet: Sheet, shown: list[Column]) -> Table:
             *(_cell(row, column) for column in shown),
             row.display,
         )
+    rough = sheet.unique_rough
     table.add_row(
-        compact_bytes(sheet.unique_files),
-        compact_bytes(sheet.unique_bytes),
+        _num(sheet.unique_files, rough),
+        _num(sheet.unique_bytes, rough),
         *([""] * len(shown)),
         UNIQUE_LABEL,
     )
@@ -454,11 +467,6 @@ def _file_table(sheet: Sheet, shown: list[Column]) -> Table:
             *(compact_bytes(row.cells.get(c.label, (0, 0))[1]) for c in shown),
             row.display,
         )
-    table.add_row(
-        compact_bytes(sheet.unique_bytes),
-        *([""] * len(shown)),
-        UNIQUE_LABEL,
-    )
     return table
 
 
@@ -580,11 +588,13 @@ def _md_table(sheet: Sheet, detail: bool) -> list[str]:
         cells.append(_num(row.total_files, total_rough))
         cells.append(_num(row.total_bytes, total_rough))
         lines.append("| " + " | ".join(cells) + " |")
-    cells = [f"`{UNIQUE_LABEL}`"]
-    for _column in sheet.columns:
-        cells += ["", ""]
-    cells += [compact_bytes(sheet.unique_files), compact_bytes(sheet.unique_bytes)]
-    lines.append("| " + " | ".join(cells) + " |")
+    if not detail:
+        rough = sheet.unique_rough
+        cells = [f"`{UNIQUE_LABEL}`"]
+        for _column in sheet.columns:
+            cells += ["", ""]
+        cells += [_num(sheet.unique_files, rough), _num(sheet.unique_bytes, rough)]
+        lines.append("| " + " | ".join(cells) + " |")
     return lines
 
 
@@ -643,12 +653,14 @@ def _csv(sheets: list[Sheet]) -> str:
                         None if rough == "?" else nbytes
                     )
                 writer.writerow(record)
-            writer.writerow(
-                {"job": sheet.job, "root": sheet.root, "scope": scope,
-                 "row": "unique", "rule_or_path": UNIQUE_LABEL,
-                 "total_files": sheet.unique_files,
-                 "total_bytes": sheet.unique_bytes}
-            )
+        # Once per sheet, not once per scope: the estimate is sheet-wide, and a
+        # per-scope copy would be double-counted by anything summing the rows.
+        writer.writerow(
+            {"job": sheet.job, "root": sheet.root, "scope": "summary",
+             "row": "unique", "rule_or_path": UNIQUE_LABEL,
+             "total_files": sheet.unique_files,
+             "total_bytes": sheet.unique_bytes}
+        )
         for note in sheet.notes:
             writer.writerow(
                 {"job": sheet.job, "scope": "note", "row": "note",
@@ -677,12 +689,20 @@ def _totals_json(sheet: Sheet) -> dict:
     """The footer's JSON. `"rough"` appears only when a caveat exists, so
     fully-priced documents keep the shape they always had."""
     total = sheet.totals()
+    # `unique_estimate` is named for what it is: a machine consumer must not
+    # read it as an exact distinct-content figure just because it is an integer.
+    unique: dict[str, object] = {
+        "files": sheet.unique_files,
+        "bytes": sheet.unique_bytes,
+    }
+    rough = sheet.unique_rough
+    if rough is not None:
+        unique["rough"] = rough
     out: dict[str, object] = {
         "rules": len(sheet.rows),
         "files": total.total_files,
         "bytes": total.total_bytes,
-        "unique_files": sheet.unique_files,
-        "unique_bytes": sheet.unique_bytes,
+        "unique_estimate": unique,
     }
     if total.rough:
         headings = {c.label: c.heading for c in sheet.columns}

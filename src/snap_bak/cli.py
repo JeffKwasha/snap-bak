@@ -853,10 +853,10 @@ def _apply_excludes_phase(runs: list) -> tuple[list, set[str]]:
             )
             continue
 
-        # One plan, used twice. It costs one `restic ls --long` per stored
-        # snapshot, which on a remote repository is the slowest thing this tool
-        # does; planning separately for the check and the rewrite did that work
-        # twice for every job with queued work.
+        # One plan, used twice. It reads every stored tree, which on a remote
+        # repository is the slowest thing this tool does; planning separately
+        # for the check and the rewrite did that work twice for every job with
+        # queued work.
         planned = apply.plan(runner)
         if apply.warns_on_newest(runner, planned):
             logger.warning(

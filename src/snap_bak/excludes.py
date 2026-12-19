@@ -1387,7 +1387,8 @@ def walk_excluded(
 
 
 # --------------------------------------------------------------------------
-# Source 2: files already stored in restic (`restic ls --long`)
+# Source 2: files already stored in restic (`restic find --json`, with
+# `restic ls --long` as the per-snapshot fallback)
 # --------------------------------------------------------------------------
 # Six fields, then the path — which may hold spaces, so never whitespace-split.
 # A symlink prints as `path -> target` under Go's capital-`L` mode; keeping the

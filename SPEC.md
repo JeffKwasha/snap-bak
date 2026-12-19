@@ -749,7 +749,11 @@ TOTAL files   TOTAL bytes        live   snap:2026-01-22_10:00Z   restic:a1b2c3d4
          0         0        0 / 0     0 / 0          0 / 0     *.iso
          3       4.5G        0 / 0     0 / 0          3 / 4.5G  + *.never-deployed
       4361       13.1T 131 / 29.8M  143 / 1.0M    30 / 4.5G   TOTAL
+      4210       12.9T                                       UNIQUE (est.)
 ```
+
+TOTAL sums each source's apparent bytes; UNIQUE (est.) counts each
+`(path, size)` row once across sources. Neither is what `prune` reclaims.
 
 [[R-EXCL-49]] **Every configured rule gets a row, including one that matches
 nothing.** The zero row is the finding: it is what separates "not deployed yet"
@@ -825,20 +829,24 @@ emits **one** document holding the lint results, every job and every source.
 
 ### Reading stored trees, and what the totals mean
 
-[[R-EXCL-69]] `--repo` reads every stored tree in **one**
-`restic find --json -s <id>... '*'` invocation, not one `restic ls --long` per
-snapshot. `ls` accepts a single snapshot ID, so N snapshots cost N process
-starts — the dominant cost on a remote repo, where concurrency overlaps latency
-but does not remove the startup. Measured here with eight snapshots: eight `ls`
-calls took 5752 ms, one `find` 723 ms. `find` emits one JSON object per snapshot
-whose `matches` carry the same `(path, size, type)` data as `ls --long`, including
-directories, symlinks (size 0), hardlinks and paths with spaces; `*` matches every
-path component, so nothing is filtered out before our own patterns are applied.
+[[R-EXCL-69]] `--repo` reads stored trees with `restic find --json -s <id>...
+'*'` in batches, not with one `restic ls --long` per snapshot. `ls` accepts a
+single snapshot ID, so N snapshots cost N process starts — the dominant cost on
+a remote repo. `find` emits a JSON **array** holding one object per snapshot it
+reported, keyed by full snapshot id, whose `matches` carry the same
+`(path, size, type)` data as `ls --long`: directories and symlinks omit `size`
+(0 bytes, as `ls` prints them), and paths with spaces or non-ASCII names are
+plain strings. `*` matches every path component, so nothing is filtered out
+before our own patterns are applied. One batch is
+`Runner._FIND_BATCH` snapshots: startup is amortised while the parsed JSON of
+the whole repository is never held at once.
 
-[[R-EXCL-70]] The single listing is keyed by snapshot id, so labels and `targets`
-still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] If that listing
-fails or omits a snapshot, the missing snapshot falls back to `restic ls --long`
-alone: one unreadable snapshot still cannot void the rest of the plan.
+[[R-EXCL-70]] Listings are yielded in the id order the caller gave, so labels
+and `targets` still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] A
+snapshot `find` did not report (a failed batch, or a snapshot with no matches at
+all) falls back to `restic ls --long` alone: one unreadable snapshot still cannot
+void the rest of the plan, and failure stays distinguishable from "not looked
+at".
 
 [[R-EXCL-72]] A TOTAL is the sum of **apparent** bytes across its sources. Restic
 deduplicates by chunk and neither `ls` nor `find` carries chunk IDs, so an exact
@@ -847,11 +855,14 @@ delta remains authoritative. A total is never presented as space that `prune`
 would reclaim.
 
 [[R-EXCL-73]] Beside TOTAL the report shows a clearly labelled **UNIQUE (est.)**
-figure that counts each `(path, size)` pair once across all sources. It estimates
-distinct excluded content, not reclaimed space: two different paths holding
-identical bytes, or a file that changed without changing size, are not resolved.
-It costs no extra I/O — path and size are already in every listing — and is never
-presented as exact.
+figure that counts each `(path, size)` row once across all sources. It is a
+heuristic for distinct excluded content, not reclaimed space and not a bound:
+two different paths holding identical bytes, or a file that changed without
+changing size, are not resolved, while a matched directory is one row at its
+subtree total, so any size change inside it counts the whole subtree again. It
+carries the TOTAL row's `?`/`+?` caveat when that row does, costs no extra I/O
+(path and size are already in every listing), and is never presented as exact:
+JSON names it `unique_estimate`.
 
 ### `apply excludes`
 
@@ -1016,15 +1027,18 @@ Two consequences that are load-bearing for anyone optimising this:
   (`share`, `lib`, extensions: ~97% hits on a real `/home`); it is pure, so the
   cache cannot change an answer, and on the config's own patterns it matched
   2.4x faster than uncached.
-- **`--repo` issues one `restic ls --long` per stored snapshot and must not be
-  "optimised" into `restic ls <snap>:<subdir>` calls.** Each restic invocation
-  costs ~0.75s before doing any work — it loads the index and tree — so N pruned
-  calls lose to one full listing at any N above two, and on a remote backend that
-  fixed cost is a network round trip.
+- **`--repo` reads stored trees with `restic find`, never with
+  `restic ls <snap>:<subdir>` calls.** Each restic invocation costs ~0.75s
+  before doing any work — it loads the index and tree — so N pruned calls lose
+  to one full listing at any N above two, and on a remote backend that fixed
+  cost is a network round trip. For the same reason the listing is one `find`
+  per batch of snapshots rather than one `ls` per snapshot: `find` accepts
+  many `-s` ids, `ls` accepts exactly one.
 
-Neither `restic backup --dry-run` nor `find` can substitute: `--dry-run` reports
-only what it **kept** (never an excluded path), and `find` has no equivalent for
-`!` negation.
+Neither `restic backup --dry-run` nor `find` can do the **matching**: `--dry-run`
+reports only what it **kept** (never an excluded path), and `find` has no
+equivalent for `!` negation. `find` is used only as a raw listing (`'*'`), and
+the patterns are applied locally by the port in `excludes.py`.
 
 A long scan reports progress to stderr about once a second, and only when
 stderr is a terminal or `-v` was passed — a piped or journalled run wants

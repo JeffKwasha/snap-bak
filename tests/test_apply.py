@@ -83,13 +83,14 @@ class FakeRunner:
         return list(self._snapshots)
 
     def repo_listings(self, ids):
+        """Mirrors Runner's stream: (id, rows) in the order asked, omissions
+        possible, and a failure part-way through."""
         self.find_calls.append(list(ids))
         if self.find_error:
             raise self.find_error
-        return {
-            sid: list(self._listings.get(sid, []))
-            for sid in ids if sid not in self.omit_from_find
-        }
+        for sid in ids:
+            if sid not in self.omit_from_find:
+                yield sid, list(self._listings.get(sid, []))
 
     def repo_listing(self, snapshot_id):
         self.ls_calls.append(snapshot_id)

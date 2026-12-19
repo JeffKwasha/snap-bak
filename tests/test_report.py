@@ -231,8 +231,43 @@ def test_unique_estimate_is_labelled_and_present_in_every_format():
         "detail", "total", "unique",
     ]
     body = json.loads(report.render([sheet], as_json=True))
-    assert body["jobs"][0]["totals"]["unique_files"] == 1
-    assert body["jobs"][0]["totals"]["unique_bytes"] == 100
+    assert body["jobs"][0]["totals"]["unique_estimate"] == {
+        "files": 1, "bytes": 100,
+    }
+
+
+def test_unique_estimate_is_one_row_per_sheet_and_not_on_the_file_sheet():
+    """The estimate is sheet-wide: a per-scope copy would be double-counted by
+    anything summing CSV rows, and the file sheet's TOTAL is detail-scope."""
+    detail = _detail([("/bak/E/a.tmp", 10), ("/bak/E/b.tmp", 20)])
+    sheet = report.build(
+        "Test", "/bak/E", ["*.tmp"], [("live", detail)],
+        detail_sources=[("live", detail)],
+    )
+    rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
+    assert [r["scope"] for r in rows if r["row"] == "unique"] == ["summary"]
+    markdown = report.render([sheet], fmt="markdown")
+    file_table = markdown.split("### files")[1]
+    assert "UNIQUE" not in file_table
+
+
+def test_unique_estimate_carries_the_same_caveat_as_the_total():
+    """`?` beside `?`, never a definite zero the walk never priced."""
+    sheet = build(
+        ["cache"],
+        [("live", [("live", [
+            {"path": "/bak/E/cache", "size": 0, "is_dir": True,
+             "rule": "cache", "files": 0, "unknown": True},
+        ])])],
+    )
+    console = report.render([sheet], width=WIDE)
+    unique = next(
+        line for line in console.splitlines()
+        if line.rstrip().endswith("UNIQUE (est.)")
+    )
+    assert "?" in unique
+    body = json.loads(report.render([sheet], as_json=True))
+    assert body["jobs"][0]["totals"]["unique_estimate"]["rough"] == "?"
 
 
 # --- the file sheet -------------------------------------------------------
@@ -408,7 +443,7 @@ def test_json_is_one_document_carrying_every_source_and_the_lint():
     }
     assert job_body["totals"] == {
         "rules": 1, "files": 3, "bytes": 30,
-        "unique_files": 3, "unique_bytes": 30,
+        "unique_estimate": {"files": 3, "bytes": 30},
     }
 
 
@@ -502,7 +537,7 @@ def test_a_priced_and_an_unpriced_rule_share_a_plus_question_total():
     body = json.loads(report.render([sheet], as_json=True))
     assert body["jobs"][0]["totals"] == {
         "rules": 2, "files": 1, "bytes": 3,
-        "unique_files": 1, "unique_bytes": 3,
+        "unique_estimate": {"files": 1, "bytes": 3, "rough": "+?"},
         "rough": {"live": "+?"},
     }
     # And a fully-priced document keeps the old shape: no rough keys at all.

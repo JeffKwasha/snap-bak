@@ -36,6 +36,21 @@ def answer(subcommand: str, argv: list[str], data: dict) -> str:
         return json.dumps(data.get("snapshots", []))
     if subcommand == "ls":
         return "\n".join(data.get("listing", []))
+    if subcommand == "find":
+        # The scenario supplies which snapshots exist and their match objects;
+        # a snapshot absent from it is absent from the answer, as a real
+        # `find` omits one with no matches.
+        wanted = [
+            argv[i + 1] for i, arg in enumerate(argv)
+            if arg == "-s" and i + 1 < len(argv)
+        ]
+        by_id = data.get("find", {})
+        return json.dumps(
+            [
+                {"snapshot": sid, "matches": by_id[sid]}
+                for sid in wanted if sid in by_id
+            ]
+        )
     if subcommand == "backup":
         summary = {
             "message_type": "summary",

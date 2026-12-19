@@ -154,8 +154,8 @@ def plan(
     """Scan this job's stored snapshots and decide what a rewrite would remove.
 
     Read-only. Executes no restic command that can mutate, creates, or delete
-    anything; the only restic calls are `snapshots` and `ls --long`, both
-    metadata.
+    anything; the only restic calls are `snapshots` and `find` (with `ls` as a
+    per-snapshot fallback), both metadata.
 
     `patterns` lets `show` evaluate a trial rule set against stored data without
     the config being touched. `execute` never passes it, so a rewrite can only
@@ -185,16 +185,26 @@ def plan(
     except job.RepoQueryError as e:
         return Plan(runner.job.name, root, excludes.ExclusionSet(), query_error=e)
 
-    # One `find` reads every tree; `ls` is only a fallback for a snapshot it
-    # could not list. Ordering still comes from `snaps`, so `targets` and the
-    # newest-snapshot check keep restic's newest-first sequence.
-    try:
-        listings = runner.repo_listings(
-            [sid for snap in snaps if (sid := snap.get("id"))]
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error("%s: cannot list stored trees: %s", runner.job.name, e)
-        listings = {}
+    # One `find` reads every stored tree, streamed a snapshot at a time; `ls`
+    # is only a fallback for a snapshot it did not list. Ordering still comes
+    # from `snaps`, so `targets` and the newest-snapshot check keep restic's
+    # newest-first sequence.
+    ids = [sid for snap in snaps if (sid := snap.get("id"))]
+    stream = iter(runner.repo_listings(ids)) if ids else iter(())
+
+    def next_listed() -> tuple[str, list] | None:
+        """The next snapshot `find` reported, or None once it is exhausted.
+
+        A failure mid-stream is a warning, not an abort: the remaining
+        snapshots fall back to `ls`, so one bad batch cannot void the plan.
+        """
+        try:
+            return next(stream, None)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("%s: cannot list stored trees: %s", runner.job.name, e)
+            return None
+
+    pending = next_listed()
     found = excludes.ExclusionSet()
     targets: list[str] = []
     for snap in snaps:
@@ -202,7 +212,10 @@ def plan(
         if not snapshot_id:
             continue
         label = snap.get("short_id") or snapshot_id[:8]
-        listing = listings.get(snapshot_id)
+        listing = None
+        if pending is not None and pending[0] == snapshot_id:
+            listing = pending[1]
+            pending = next_listed()
         if listing is None:
             try:
                 listing = runner.repo_listing(snapshot_id)
@@ -413,9 +426,9 @@ def rewrite_drop_excluded(runner, entry, p: Plan | None = None) -> tuple[job.Res
 
     `p` lets a caller that has already built a plan hand it over. The run's
     orchestrator does exactly that — it needs the plan to check the newest
-    snapshot anyway — and planning again costs one `restic ls --long` per stored
-    snapshot, which on a remote repository is the most expensive thing this tool
-    does. Building it once and reusing it halves the network work per job.
+    snapshot anyway — and planning again reads every stored tree, which on a
+    remote repository is the most expensive thing this tool does. Building it
+    once and reusing it halves the network work per job.
     """
     result = execute(runner, p if p is not None else plan(runner))
     return result, {runner.repo.path} if result.status == job.ResultStatus.SUCCESS else set()
