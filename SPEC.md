@@ -652,7 +652,7 @@ survey, then copy the pattern into the job's `ignore_file` to make it real.
 | `--price` | the same walk, descending into matched directories | local; adds one stat per file beneath every rule |
 | `--reveal` / `--reveal-file` | the same walk, descending only into the revealed matches, listed | local; adds the revealed subtrees' stats |
 | `--snaps` | every local btrfs snapshot dir | local, one walk per snapshot |
-| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + `restic ls` per snapshot) |
+| `--repo` | files stored in restic snapshots | **network** (`restic snapshots` + one `restic find` per batch of snapshots) |
 | `--all` | every selector above | includes the network path |
 
 [[R-EXCL-31]] A selector adds a **column**, not a separate report: the same
@@ -749,7 +749,11 @@ TOTAL files   TOTAL bytes        live   snap:2026-01-22_10:00Z   restic:a1b2c3d4
          0         0        0 / 0     0 / 0          0 / 0     *.iso
          3       4.5G        0 / 0     0 / 0          3 / 4.5G  + *.never-deployed
       4361       13.1T 131 / 29.8M  143 / 1.0M    30 / 4.5G   TOTAL
+      4210       12.9T                                       UNIQUE (est.)
 ```
+
+TOTAL sums each source's apparent bytes; UNIQUE (est.) counts each
+`(path, size)` row once across sources. Neither is what `prune` reclaims.
 
 [[R-EXCL-49]] **Every configured rule gets a row, including one that matches
 nothing.** The zero row is the finding: it is what separates "not deployed yet"
@@ -822,6 +826,49 @@ without disturbing a number.
 the union of every job's source columns: two jobs rarely share a snapshot set,
 and a header per job is not a table any importer accepts. [[R-EXCL-68]] `--json`
 emits **one** document holding the lint results, every job and every source.
+
+### Reading stored trees, and what the totals mean
+
+[[R-EXCL-69]] `--repo` reads stored trees with `restic find --json -s <id>...
+'*'` in batches, not with one `restic ls --long` per snapshot. `ls` accepts a
+single snapshot ID, so N snapshots cost N process starts — the dominant cost on
+a remote repo. `find` emits a JSON **array** holding one object per snapshot it
+reported, keyed by full snapshot id, whose `matches` carry the same
+`(path, size, type)` data as `ls --long`: directories and symlinks omit `size`
+(0 bytes, as `ls` prints them), and paths with spaces or non-ASCII names are
+plain strings. `*` matches every path component, so nothing is filtered out
+before our own patterns are applied. One batch is
+`Runner._FIND_BATCH` snapshots: startup is amortised while the parsed JSON of
+the whole repository is never held at once.
+
+[[R-EXCL-70]] Listings are yielded in the id order the caller gave, so labels
+and `targets` still follow `restic snapshots`' newest-first order. [[R-EXCL-71]] A
+snapshot `find` did not report (one with no matches at all) is retried with
+`restic ls --long` rather than assumed empty. A listing that **fails** is not a
+missing tree: restic's own exit status is the difference, and it is never
+discarded. `repo_listing()` raises `RepoQueryError` exactly as
+`repo_snapshots()` does, the first failed `find` batch ends the stream instead
+of probing later batches, and `plan()` stops at the first failure and carries it
+as `query_error` with no partial plan. One unreadable snapshot can therefore
+void the plan (unlike a walk error, [[R-EXCL-43]]), because an empty table is
+indistinguishable from a clean repository: `show excludes --repo` exits 30/41,
+and `apply` refuses to queue or rewrite.
+
+[[R-EXCL-72]] A TOTAL is the sum of **apparent** bytes across its sources. Restic
+deduplicates by chunk and neither `ls` nor `find` carries chunk IDs, so an exact
+reclaimed figure is not available read-only; [[R-EXCL-56]]'s post-prune `stats`
+delta remains authoritative. A total is never presented as space that `prune`
+would reclaim.
+
+[[R-EXCL-73]] Beside TOTAL the report shows a clearly labelled **UNIQUE (est.)**
+figure that counts each `(path, size)` row once across all sources. It is a
+heuristic for distinct excluded content, not reclaimed space and not a bound:
+two different paths holding identical bytes, or a file that changed without
+changing size, are not resolved, while a matched directory is one row at its
+subtree total, so any size change inside it counts the whole subtree again. It
+carries the TOTAL row's `?`/`+?` caveat when that row does, costs no extra I/O
+(path and size are already in every listing), and is never presented as exact:
+JSON names it `unique_estimate`.
 
 ### `apply excludes`
 
@@ -986,15 +1033,18 @@ Two consequences that are load-bearing for anyone optimising this:
   (`share`, `lib`, extensions: ~97% hits on a real `/home`); it is pure, so the
   cache cannot change an answer, and on the config's own patterns it matched
   2.4x faster than uncached.
-- **`--repo` issues one `restic ls --long` per stored snapshot and must not be
-  "optimised" into `restic ls <snap>:<subdir>` calls.** Each restic invocation
-  costs ~0.75s before doing any work — it loads the index and tree — so N pruned
-  calls lose to one full listing at any N above two, and on a remote backend that
-  fixed cost is a network round trip.
+- **`--repo` reads stored trees with `restic find`, never with
+  `restic ls <snap>:<subdir>` calls.** Each restic invocation costs ~0.75s
+  before doing any work — it loads the index and tree — so N pruned calls lose
+  to one full listing at any N above two, and on a remote backend that fixed
+  cost is a network round trip. For the same reason the listing is one `find`
+  per batch of snapshots rather than one `ls` per snapshot: `find` accepts
+  many `-s` ids, `ls` accepts exactly one.
 
-Neither `restic backup --dry-run` nor `find` can substitute: `--dry-run` reports
-only what it **kept** (never an excluded path), and `find` has no equivalent for
-`!` negation.
+Neither `restic backup --dry-run` nor `find` can do the **matching**: `--dry-run`
+reports only what it **kept** (never an excluded path), and `find` has no
+equivalent for `!` negation. `find` is used only as a raw listing (`'*'`), and
+the patterns are applied locally by the port in `excludes.py`.
 
 A long scan reports progress to stderr about once a second, and only when
 stderr is a terminal or `-v` was passed — a piped or journalled run wants

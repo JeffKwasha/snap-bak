@@ -186,6 +186,94 @@ def test_totals_row_covers_every_rule():
     assert totals.cells[excludes.LIVE] == (9, 430)
 
 
+# --- the unique estimate --------------------------------------------------
+
+
+def test_unique_estimate_counts_one_path_once_across_snapshots():
+    """[[R-EXCL-72]] [[R-EXCL-73]] TOTAL stays the per-source sum; the estimate
+    is a separate, labelled figure, not a replacement for it."""
+    sheet = build(
+        ["*.pth"],
+        [("repo", [
+            ("s1", [("/bak/E/m.pth", 372 * 1024**2, False, "*.pth", 1)]),
+            ("s2", [("/bak/E/m.pth", 372 * 1024**2, False, "*.pth", 1)]),
+            ("s3", [("/bak/E/m.pth", 372 * 1024**2, False, "*.pth", 1)]),
+        ])],
+    )
+    # TOTAL still sums apparent bytes per source; UNIQUE is the estimate.
+    assert sheet.totals().total_bytes == 3 * 372 * 1024**2
+    assert (sheet.unique_files, sheet.unique_bytes) == (1, 372 * 1024**2)
+
+
+def test_unique_estimate_keeps_two_sizes_of_the_same_path():
+    sheet = build(
+        ["*.pth"],
+        [("repo", [
+            ("s1", [("/bak/E/m.pth", 100, False, "*.pth", 1)]),
+            ("s2", [("/bak/E/m.pth", 200, False, "*.pth", 1)]),
+        ])],
+    )
+    assert sheet.unique_bytes == 300
+
+
+def test_unique_estimate_is_labelled_and_present_in_every_format():
+    sheet = build(
+        ["*.pth"],
+        [("repo", [
+            ("s1", [("/bak/E/m.pth", 100, False, "*.pth", 1)]),
+            ("s2", [("/bak/E/m.pth", 100, False, "*.pth", 1)]),
+        ])],
+    )
+    assert "UNIQUE (est.)" in report.render([sheet], width=WIDE)
+    assert "UNIQUE (est.)" in report.render([sheet], fmt="markdown")
+    rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
+    assert [r["row"] for r in rows if r["row"] != "note"] == [
+        "detail", "total", "unique",
+    ]
+    body = json.loads(report.render([sheet], as_json=True))
+    assert body["jobs"][0]["totals"]["unique_estimate"] == {
+        "files": 1, "bytes": 100,
+    }
+
+
+def test_unique_estimate_is_one_row_per_sheet_and_not_on_the_file_sheet():
+    """The estimate is sheet-wide: a per-scope copy would be double-counted by
+    anything summing CSV rows, and the file sheet's TOTAL is detail-scope."""
+    detail = _detail([("/bak/E/a.tmp", 10), ("/bak/E/b.tmp", 20)])
+    sheet = report.build(
+        "Test", "/bak/E", ["*.tmp"], [("live", detail)],
+        detail_sources=[("live", detail)],
+    )
+    rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
+    assert [r["scope"] for r in rows if r["row"] == "unique"] == ["summary"]
+    markdown = report.render([sheet], fmt="markdown")
+    file_table = markdown.split("### files")[1]
+    assert "UNIQUE" not in file_table
+
+
+def test_unique_estimate_carries_the_same_caveat_as_the_total():
+    """`?` beside `?`, never a definite zero the walk never priced."""
+    sheet = build(
+        ["cache"],
+        [("live", [("live", [
+            {"path": "/bak/E/cache", "size": 0, "is_dir": True,
+             "rule": "cache", "files": 0, "unknown": True},
+        ])])],
+    )
+    console = report.render([sheet], width=WIDE)
+    unique = next(
+        line for line in console.splitlines()
+        if line.rstrip().endswith("UNIQUE (est.)")
+    )
+    assert "?" in unique
+    body = json.loads(report.render([sheet], as_json=True))
+    assert body["jobs"][0]["totals"]["unique_estimate"]["rough"] == "?"
+    # CSV's convention for unknown is an empty cell, never a definite 0.
+    rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
+    unique_csv = next(r for r in rows if r["row"] == "unique")
+    assert unique_csv["total_files"] == "" and unique_csv["total_bytes"] == ""
+
+
 # --- the file sheet -------------------------------------------------------
 
 
@@ -333,7 +421,7 @@ def test_csv_marks_the_total_row():
             excludes.LIVE, [("/bak/E/a.tmp", 10, False, "*.tmp", 1)])])],
     )
     rows = list(csv.DictReader(io.StringIO(report.render([sheet], fmt="csv"))))
-    assert [r["row"] for r in rows] == ["detail", "total"]
+    assert [r["row"] for r in rows] == ["detail", "total", "unique"]
 
 
 def test_json_is_one_document_carrying_every_source_and_the_lint():
@@ -357,7 +445,10 @@ def test_json_is_one_document_carrying_every_source_and_the_lint():
     assert job_body["rules"][0]["sources"]["snap:2026-01-22"] == {
         "files": 2, "bytes": 20,
     }
-    assert job_body["totals"] == {"rules": 1, "files": 3, "bytes": 30}
+    assert job_body["totals"] == {
+        "rules": 1, "files": 3, "bytes": 30,
+        "unique_estimate": {"files": 3, "bytes": 30},
+    }
 
 
 def test_json_reports_a_rule_matching_nothing():
@@ -449,7 +540,9 @@ def test_a_priced_and_an_unpriced_rule_share_a_plus_question_total():
 
     body = json.loads(report.render([sheet], as_json=True))
     assert body["jobs"][0]["totals"] == {
-        "rules": 2, "files": 1, "bytes": 3, "rough": {"live": "+?"},
+        "rules": 2, "files": 1, "bytes": 3,
+        "unique_estimate": {"files": 1, "bytes": 3, "rough": "+?"},
+        "rough": {"live": "+?"},
     }
     # And a fully-priced document keeps the old shape: no rough keys at all.
     clean = json.loads(report.render([build(["*.tmp"], [])], as_json=True))

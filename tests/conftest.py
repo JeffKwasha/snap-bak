@@ -187,9 +187,12 @@ def install_fake_restic(tmp_path, monkeypatch):
 
         @staticmethod
         def records():
+            # The scenario file shares the `fake-restic-*.json` shape but is an
+            # input, not a recorded invocation.
             return [
                 json.loads(path.read_text())
                 for path in sorted(cache.glob("fake-restic-*.json"))
+                if path.name != "fake-restic-scenario.json"
             ]
 
     return FakeRestic

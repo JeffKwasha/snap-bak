@@ -17,7 +17,8 @@ thing that acts on a plan. A *mode* is what you do with the result:
 so the dry-run a user approves cannot drift from the run that follows.
 
 Runner is used only through this surface: `job`, `repo`, `tag`, `mount_point`,
-`dry_run`, `window`, `repo_snapshots()`, `repo_listing(id)`, `run_command()`.
+`dry_run`, `window`, `repo_snapshots()`, `repo_listings(ids)`,
+`repo_listing(id)` (fallback), `run_command()`.
 """
 
 from __future__ import annotations
@@ -153,8 +154,8 @@ def plan(
     """Scan this job's stored snapshots and decide what a rewrite would remove.
 
     Read-only. Executes no restic command that can mutate, creates, or delete
-    anything; the only restic calls are `snapshots` and `ls --long`, both
-    metadata.
+    anything; the only restic calls are `snapshots` and `find` (with `ls` as a
+    per-snapshot fallback), both metadata.
 
     `patterns` lets `show` evaluate a trial rule set against stored data without
     the config being touched. `execute` never passes it, so a rewrite can only
@@ -167,8 +168,11 @@ def plan(
     reason next to the job it belongs to and fail the exit code, while the other
     jobs still get their answer.
 
-    A snapshot that dies *mid-scan* is the opposite case and stays non-fatal: a
-    target we failed to see is not removed, which is the safe direction.
+    A snapshot whose *listing* fails is not skipped: restic said it could not
+    read, and a plan missing that snapshot's rows is indistinguishable from a
+    clean repository. The first such failure stops the scan and is carried as
+    `query_error` with no partial plan, so `show` exits non-zero and `apply`
+    refuses rather than rewriting a subset.
     """
     raw = excludes.patterns_for_job(runner.job)
     parsed = patterns if patterns is not None else excludes.parse_patterns(raw)
@@ -184,20 +188,56 @@ def plan(
     except job.RepoQueryError as e:
         return Plan(runner.job.name, root, excludes.ExclusionSet(), query_error=e)
 
+    # One `find` reads every stored tree, streamed a snapshot at a time; `ls`
+    # is only a fallback for a snapshot it did not report. Ordering still comes
+    # from `snaps`, so `targets` and the newest-snapshot check keep restic's
+    # newest-first sequence.
+    ids = [sid for snap in snaps if (sid := snap.get("id"))]
+    stream = iter(runner.repo_listings(ids)) if ids else iter(())
+
+    def failed(error: Exception) -> Plan:
+        """Give up on this job, as unread rather than as empty.
+
+        The partial rows are dropped, including the caller's detail set: a
+        table holding only the snapshots read before the failure would look
+        like a complete answer with holes in it.
+        """
+        if not isinstance(error, job.RepoQueryError):
+            error = job.RepoQueryError(runner.repo.path, None, str(error))
+        logger.error("%s: cannot list stored snapshots: %s", runner.job.name, error)
+        if detail_into is not None:
+            detail_into.entries.clear()
+            detail_into.per_snapshot.clear()
+            detail_into.per_snapshot_files.clear()
+        return Plan(
+            runner.job.name, root, excludes.ExclusionSet(), query_error=error
+        )
+
     found = excludes.ExclusionSet()
     targets: list[str] = []
+    pending = None
+    if ids:
+        try:
+            pending = next(stream, None)
+        except Exception as e:  # noqa: BLE001
+            return failed(e)
     for snap in snaps:
         snapshot_id = snap.get("id")
         if not snapshot_id:
             continue
         label = snap.get("short_id") or snapshot_id[:8]
-        try:
-            listing = runner.repo_listing(snapshot_id)
-        # One unreadable snapshot must not void the rest of the plan; the
-        # listing failure is reported per snapshot.
-        except Exception as e:  # noqa: BLE001
-            logger.error("%s: cannot list snapshot %s: %s", runner.job.name, label, e)
-            continue
+        listing = None
+        if pending is not None and pending[0] == snapshot_id:
+            listing = pending[1]
+            try:
+                pending = next(stream, None)
+            except Exception as e:  # noqa: BLE001
+                return failed(e)
+        if listing is None:
+            try:
+                listing = runner.repo_listing(snapshot_id)
+            except Exception as e:  # noqa: BLE001
+                return failed(e)
         excludes.collect_from_listing(
             listing, label, parsed, into=found,
             attribute_rules=True, detail_into=detail_into,
@@ -398,9 +438,9 @@ def rewrite_drop_excluded(runner, entry, p: Plan | None = None) -> tuple[job.Res
 
     `p` lets a caller that has already built a plan hand it over. The run's
     orchestrator does exactly that — it needs the plan to check the newest
-    snapshot anyway — and planning again costs one `restic ls --long` per stored
-    snapshot, which on a remote repository is the most expensive thing this tool
-    does. Building it once and reusing it halves the network work per job.
+    snapshot anyway — and planning again reads every stored tree, which on a
+    remote repository is the most expensive thing this tool does. Building it
+    once and reusing it halves the network work per job.
     """
     result = execute(runner, p if p is not None else plan(runner))
     return result, {runner.repo.path} if result.status == job.ResultStatus.SUCCESS else set()

@@ -51,6 +51,9 @@ _UNITS = "KMGTP"
 # Beyond this a label is folded onto extra lines rather than allowed to push the
 # numbers off screen: the numbers are the report, the label is a label.
 _MAX_LABEL = 60
+# Distinct (path, size) pairs counted once across sources. An estimate, not the
+# space prune reclaims: restic deduplicates by chunk, which a listing lacks.
+UNIQUE_LABEL = "UNIQUE (est.)"
 
 
 def human_bytes(n: int) -> str:
@@ -152,6 +155,21 @@ class Sheet:
     detail: list[Row] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     truncated: int = 0
+    # Distinct (path, size) pairs, counted once across every source. Cheap:
+    # both fields are already in each listing; careful: an estimate, never a
+    # claim about the bytes prune would actually reclaim.
+    unique_files: int = 0
+    unique_bytes: int = 0
+
+    @property
+    def unique_rough(self) -> str | None:
+        """The caveat the UNIQUE figure shares with the TOTAL row.
+
+        The estimate is built from the same rows, so an unpriced or partly
+        priced total makes it at least as rough: a definite `0` beside `?`
+        would claim knowledge the walk never had.
+        """
+        return _total_rough(self.totals())
 
     def totals(self, detail: bool = False) -> Row:
         """The footer: every rule's files and bytes, summed per column.
@@ -280,8 +298,32 @@ def build(
         truncated = len(detail) - limit
         detail = detail[:limit]
 
+    # One row per distinct (path, size), counted once however many sources hold
+    # it. A file whose size changed between snapshots is two rows: restic would
+    # store both versions. Nothing here needs a second walk or restic call.
+    seen: dict[tuple[str, int], int] = {}
+    for _kind, found in sources:
+        for label, paths in found.per_snapshot.items():
+            counts = found.per_snapshot_files.get(label, {})
+            for path, nbytes in paths.items():
+                key = (path, nbytes)
+                seen[key] = max(seen.get(key, 0), counts.get(path, 0))
+    unique_files = sum(seen.values())
+    unique_bytes = sum(size for _path, size in seen)
+
+    notes: list[str] = []
+    if len(columns) > 1:
+        notes.append(
+            "TOTAL sums apparent bytes per source without deduplication. "
+            "UNIQUE (est.) counts each (path, size) once across sources; a "
+            "matched directory is one row at its subtree total, so it is a "
+            "heuristic, not a bound. Neither is the space prune reclaims: "
+            "restic deduplicates by chunk."
+        )
     return Sheet(job=job, root=root, columns=columns, rows=rows,
-                 detail=detail, truncated=truncated)
+                 detail=detail, truncated=truncated,
+                 unique_files=unique_files, unique_bytes=unique_bytes,
+                 notes=notes)
 
 
 def _ordered_labels(found: excludes.ExclusionSet) -> list[str]:
@@ -398,6 +440,13 @@ def _rule_table(sheet: Sheet, shown: list[Column]) -> Table:
             *(_cell(row, column) for column in shown),
             row.display,
         )
+    rough = sheet.unique_rough
+    table.add_row(
+        _num(sheet.unique_files, rough),
+        _num(sheet.unique_bytes, rough),
+        *([""] * len(shown)),
+        UNIQUE_LABEL,
+    )
     return table
 
 
@@ -539,6 +588,13 @@ def _md_table(sheet: Sheet, detail: bool) -> list[str]:
         cells.append(_num(row.total_files, total_rough))
         cells.append(_num(row.total_bytes, total_rough))
         lines.append("| " + " | ".join(cells) + " |")
+    if not detail:
+        rough = sheet.unique_rough
+        cells = [f"`{UNIQUE_LABEL}`"]
+        for _column in sheet.columns:
+            cells += ["", ""]
+        cells += [_num(sheet.unique_files, rough), _num(sheet.unique_bytes, rough)]
+        lines.append("| " + " | ".join(cells) + " |")
     return lines
 
 
@@ -597,6 +653,17 @@ def _csv(sheets: list[Sheet]) -> str:
                         None if rough == "?" else nbytes
                     )
                 writer.writerow(record)
+        # Once per sheet, not once per scope: the estimate is sheet-wide, and a
+        # per-scope copy would be double-counted by anything summing the rows.
+        # An unpriced estimate writes empty, the same convention as a `?` cell:
+        # `0` would claim "scanned and priced, nothing there".
+        unique_rough = sheet.unique_rough
+        writer.writerow(
+            {"job": sheet.job, "root": sheet.root, "scope": "summary",
+             "row": "unique", "rule_or_path": UNIQUE_LABEL,
+             "total_files": None if unique_rough == "?" else sheet.unique_files,
+             "total_bytes": None if unique_rough == "?" else sheet.unique_bytes}
+        )
         for note in sheet.notes:
             writer.writerow(
                 {"job": sheet.job, "scope": "note", "row": "note",
@@ -625,10 +692,20 @@ def _totals_json(sheet: Sheet) -> dict:
     """The footer's JSON. `"rough"` appears only when a caveat exists, so
     fully-priced documents keep the shape they always had."""
     total = sheet.totals()
+    # `unique_estimate` is named for what it is: a machine consumer must not
+    # read it as an exact distinct-content figure just because it is an integer.
+    unique: dict[str, object] = {
+        "files": sheet.unique_files,
+        "bytes": sheet.unique_bytes,
+    }
+    rough = sheet.unique_rough
+    if rough is not None:
+        unique["rough"] = rough
     out: dict[str, object] = {
         "rules": len(sheet.rows),
         "files": total.total_files,
         "bytes": total.total_bytes,
+        "unique_estimate": unique,
     }
     if total.rough:
         headings = {c.label: c.heading for c in sheet.columns}

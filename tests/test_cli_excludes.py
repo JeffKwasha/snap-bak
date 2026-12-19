@@ -132,7 +132,10 @@ class TestLiveOutput:
         _code, out = show(capsys, [rj], "live", view=cli._View(as_json=True))
         data = json.loads(out)
         job_body = data["jobs"][0]
-        assert job_body["totals"] == {"rules": 1, "files": 1, "bytes": 3}
+        assert job_body["totals"] == {
+            "rules": 1, "files": 1, "bytes": 3,
+            "unique_estimate": {"files": 1, "bytes": 3},
+        }
         assert job_body["rules"][0]["rule"] == "*.tmp"
         assert job_body["rules"][0]["sources"]["live"] == {"files": 1, "bytes": 3}
 

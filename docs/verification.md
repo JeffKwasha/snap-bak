@@ -50,23 +50,53 @@ directories, saving IO on the repository.
 tree load), so N pruned calls lose to one full listing at any N above two. On a
 remote backend the fixed cost is a network round trip. Not implemented.
 
+### One `find` instead of one `ls` per snapshot
+
+The same fixed cost argues against the *other* split: `restic ls` accepts only
+one snapshot ID (a second positional argument is a directory filter), so N
+stored snapshots meant N process starts. `restic find` accepts many `-s` IDs
+and emits a JSON array holding one object per reported snapshot, with the same
+`(path, size, type)` data as `ls --long` (directories and symlinks omit
+`size`, i.e. 0 bytes; hardlinks appear once per path; spaces and non-ASCII
+names are plain strings). A `*` pattern matches every path component, so the
+full tree is emitted and snap-bak's own matcher stays the only thing deciding
+what is excluded.
+
+Measured on this host, eight snapshots of one tree:
+
+| Command | Wall time |
+|---------|----------:|
+| 8 × `restic ls --long <id>` | 5752 ms |
+| 1 × `restic find --json -s <id>... '*'` | 723 ms |
+
+The saving is process startup, not tree walking, so it holds whether the repo
+is local or remote.
+
+`find` output is parsed in batches (`Runner._FIND_BATCH`, 8 snapshots) and
+yielded one snapshot at a time, with the raw text and parsed document dropped
+before the rows are yielded: a whole-repo `find` would hold every node of every
+snapshot at once, while a batch holds at most eight snapshots' worth and the
+caller drops each as it is consumed. A failed or partial batch falls back to
+per-snapshot `ls`, keeping the failure isolation the planner needs.
+
 ### External tooling evaluated and rejected
 
 - `restic backup --dry-run --json` reports only what it **kept** (`unchanged` /
   `modified` actions); excluded paths are never emitted. Cannot answer "what
   would these rules exclude".
-- `find` translation of restic patterns is not viable: `!` negation has no
-  `find` equivalent, and `**` semantics differ. `find` itself is ~4x faster than
-  the Python walk, so this is a real loss of headroom, but it cannot be had.
+- Translating restic patterns into `find` patterns is not viable: `!` negation
+  has no `find` equivalent, and `**` semantics differ. `find` is still used as a
+  raw listing (`'*'`), with the ported matcher deciding locally — see *One
+  `find` instead of one `ls` per snapshot*.
 - Multiprocessing: not pursued. Single-threaded walk is 4.7s on 80k files with a
   realistic pattern set, and `os.scandir` releases the GIL.
 
 ### Duplicate `apply.plan()` in the queued phase
 
 `warns_on_newest(apply.plan(runner))` planned, then the task handler planned
-again: two `restic ls --long` per stored snapshot per job. Now 4 restic calls
-per job where there were 6, with `Plan` carrying the newest snapshot id so the
-check does not re-list the repository.
+again: the stored trees were read twice per job. Now one plan is built and
+handed to the handler, and `Plan` carries the newest snapshot id so the check
+does not re-list the repository.
 
 ### Exclude semantics: undocumented upstream (restic 0.19.1)
 

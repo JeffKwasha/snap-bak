@@ -810,6 +810,7 @@ TOTAL files   TOTAL bytes        live   snap:2026-01-22_10:00Z   restic:a1b2c3d4
          0         0       0 / 0     0 / 0          0 / 0     *.iso
          3       4.5G       0 / 0     0 / 0          3 / 4.5G  + *.never-deployed
       4361       13.1T 131 / 29.8M  143 / 1.0M    30 / 4.5G   TOTAL
+      4210       12.9T                                       UNIQUE (est.)
 ```
 
 **Every configured rule gets a row, including one that matches nothing.** The
@@ -828,6 +829,14 @@ a regular file, a symlink, or a hardlink.
 - **A hardlink is counted once per path**, matching restic's own `ls`, which
   reports every hardlinked path at full size. The figure overstates what
   `prune` reclaims by exactly the shared blocks.
+
+A TOTAL sums apparent bytes across sources: the same file in nine snapshots is
+counted nine times, because restic deduplicates by chunk and a stored listing
+carries no chunk IDs. Only a post-prune `stats` delta gives the exact reclaimed
+figure. Alongside TOTAL, **UNIQUE (est.)** counts each `(path, size)` row once
+as a heuristic for shared content, not as a bound or as space reclaimed: a
+matched directory is one row at its subtree total, so a change inside it
+re-counts the whole subtree.
 
 #### `-v` adds the file sheet
 
@@ -864,9 +873,10 @@ sudo -u snap-bak snap-bak show excludes --all --format csv > excludes.csv
 
 CSV columns: `job, root, scope, row, rule_or_path`, then `<source>_files` /
 `<source>_bytes` per source, then `total_files`, `total_bytes`. Bytes are raw
-integers, never abbreviated. `scope` is `rule`, `file` or `note`; `row` is
-`detail` or `total`. Two jobs rarely share a snapshot set, so the header is the
-union of every job's columns — one table a spreadsheet can load.
+integers, never abbreviated. `scope` is `rule`, `file`, `note` or `summary`;
+`row` is `detail`, `total`, `unique` or `note`. Two jobs rarely share a
+snapshot set, so the header is the union of every job's columns — one table a
+spreadsheet can load.
 
 `--json` emits **one document** for the whole invocation — lint, every job,
 every source — because two JSON objects on stdout is not a JSON document:
@@ -879,7 +889,8 @@ every source — because two JSON objects on stdout is not a JSON document:
                       "sources": {"live": {"files": 123, "bytes": 987}},
                       "total_files": 123, "total_bytes": 987}],
            "files": [], "files_omitted": 0,
-           "totals": {"rules": 4, "files": 4361, "bytes": 13000000000},
+           "totals": {"rules": 4, "files": 4361, "bytes": 13000000000,
+                      "unique_estimate": {"files": 4210, "bytes": 12900000000}},
            "notes": []}]}
 ```
 

@@ -603,6 +603,198 @@ class TestFakeResticHarness:
         listing = runner.repo_listing("a" * 64)
         assert listing == [("/bak/Test/keep.txt", 4, False)]
 
+    def test_bulk_listing_reads_every_tree_in_one_find(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-69]] [[R-EXCL-70]]
+        fake = install_fake_restic(tmp_path, monkeypatch)
+        fake.scenario(find={
+            "a" * 64: [
+                {"path": "/bak/Test", "type": "dir"},
+                {"path": "/bak/Test/keep.txt", "type": "file", "size": 4},
+                {"path": "/bak/Test/link", "type": "symlink"},
+            ],
+            "b" * 64: [{"path": "/bak/Test/b.txt", "type": "file", "size": 1}],
+            "c" * 64: [],
+        })
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+
+        # The fake emits in reverse of the requested order, and omits the empty
+        # tree, both as restic does.
+        got = dict(runner.repo_listings(["c" * 64, "b" * 64, "a" * 64]))
+
+        assert list(got) == ["b" * 64, "a" * 64], (
+            "requested order, and a snapshot find omitted is not reported"
+        )
+        assert got["a" * 64] == [
+            ("/bak/Test", 0, True),
+            ("/bak/Test/keep.txt", 4, False),
+            ("/bak/Test/link", 0, False),
+        ], "dirs/symlinks at 0"
+        find = [r for r in fake.records() if r["argv"][3] == "find"]
+        assert len(find) == 1
+        assert find[0]["argv"].count("-s") == 3
+        assert find[0]["argv"][-1] == "*", "nothing filtered before our patterns"
+
+    def test_bulk_listing_batches_a_long_id_list(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-69]]
+        """One find for a handful, several for many: peak memory stays bounded
+        by a batch, and startup is still amortised."""
+        fake = install_fake_restic(tmp_path, monkeypatch)
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        fake.scenario(find={
+            sid: [{"path": f"/bak/{sid}", "type": "dir"}] for sid in ids
+        })
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+
+        got = dict(runner.repo_listings(ids))
+
+        assert list(got) == ids
+        find = [r for r in fake.records() if r["argv"][3] == "find"]
+        assert len(find) == 2, "one batch of _FIND_BATCH, plus the remainder"
+        assert [r["argv"].count("-s") for r in find] == [
+            Runner._FIND_BATCH, len(ids) - Runner._FIND_BATCH,
+        ]
+
+    def test_bulk_listing_survives_malformed_json_shapes(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        shapes = [
+            {"snapshot": "a" * 64, "matches": None},
+            {"snapshot": "b" * 64, "matches": [
+                {"path": "/bak/x", "type": "dir"},
+                "junk",
+                {"path": 7},
+                {"path": "/bak/odd-size", "type": "file", "size": "4"},
+            ]},
+            "not-an-object",
+            {"matches": [{"path": "/bak/no-id"}]},
+        ]
+        monkeypatch.setattr(
+            runner, "run_command",
+            lambda cmd, timeout=None: subprocess.CompletedProcess(
+                cmd, 0, json.dumps(shapes), ""
+            ),
+        )
+        # A snapshot whose `matches` is not a list is left unreported, so the
+        # caller retries it with `ls` instead of reading it as empty.
+        assert dict(runner.repo_listings(["a" * 64, "b" * 64])) == {
+            "b" * 64: [("/bak/x", 0, True), ("/bak/odd-size", 0, False)],
+        }
+
+    def test_bulk_listing_keeps_an_explicitly_empty_tree(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """An object with `matches: []` is a reported, empty tree, not a miss:
+        restic normally omits those, but the parser must not confuse the two."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        monkeypatch.setattr(
+            runner, "run_command",
+            lambda cmd, timeout=None: subprocess.CompletedProcess(
+                cmd, 0, json.dumps([{"snapshot": "a" * 64, "matches": []}]), ""
+            ),
+        )
+        assert dict(runner.repo_listings(["a" * 64])) == {"a" * 64: []}
+
+    def test_bulk_listing_stops_at_a_failed_batch(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """A failed batch raises and later batches are not probed: restic said
+        the read failed, and an empty answer would say it succeeded."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        calls = []
+
+        def flaky(cmd, timeout=None):
+            calls.append(cmd)
+            raise subprocess.CalledProcessError(11, cmd)
+
+        monkeypatch.setattr(runner, "run_command", flaky)
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            list(runner.repo_listings(ids))
+        assert caught.value.returncode == 11
+        assert caught.value.retryable is True
+        assert len(calls) == 1, "no later batch after the first failure"
+
+    @pytest.mark.parametrize("stdout", ["not json", '{"snapshot": "x"}'])
+    def test_bulk_listing_raises_for_unusable_output(
+        self, monkeypatch, tmp_path, stdout
+    ):  # [[R-EXCL-71]]
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        monkeypatch.setattr(
+            runner, "run_command",
+            lambda cmd, timeout=None: subprocess.CompletedProcess(
+                cmd, 0, stdout, ""
+            ),
+        )
+        with pytest.raises(job_mod.RepoQueryError):
+            list(runner.repo_listings(["a" * 64]))
+
+    def test_bulk_listing_yields_nothing_when_restic_fails(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+
+        def boom(cmd, timeout=None):
+            raise subprocess.CalledProcessError(1, cmd)
+
+        monkeypatch.setattr(runner, "run_command", boom)
+        with pytest.raises(job_mod.RepoQueryError):
+            list(runner.repo_listings(["a" * 64]))
+
+    def test_repo_listing_raises_when_restic_fails(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """One snapshot, same contract as the bulk path: failure is not []."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+
+        def boom(cmd, timeout=None):
+            raise subprocess.CalledProcessError(12, cmd)
+
+        monkeypatch.setattr(runner, "run_command", boom)
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            runner.repo_listing("a" * 64)
+        assert caught.value.returncode == 12
+
+        def timed_out(cmd, timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout or 1)
+
+        monkeypatch.setattr(runner, "run_command", timed_out)
+        with pytest.raises(job_mod.RepoQueryError) as caught:
+            runner.repo_listing("a" * 64)
+        assert caught.value.returncode is None
+
+    def test_bulk_listing_timeout_grows_with_the_batch(
+        self, monkeypatch, tmp_path
+    ):  # [[R-EXCL-71]]
+        """A batch does a batch's work: its ceiling is never below what the
+        same ids would have had as separate `ls` calls."""
+        rj, _src, _repo = resolved_job(tmp_path, monkeypatch, excludes_list=[])
+        runner = job_mod.Runner(rj)
+        timeouts = []
+
+        def record(cmd, timeout=None):
+            timeouts.append(timeout)
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        monkeypatch.setattr(runner, "run_command", record)
+        ids = [f"{i:064x}" for i in range(1, Runner._FIND_BATCH + 2)]
+        list(runner.repo_listings(ids))
+        # Per batch, not per call: the formula must follow the batch length.
+        assert timeouts == [
+            config.REPO_CHECK_TIMEOUT * Runner._FIND_BATCH,
+            config.REPO_CHECK_TIMEOUT * (len(ids) - Runner._FIND_BATCH),
+        ]
+
 
 class TestLogSummary:
     def test_summarizes_permission_denials_by_top_directory(self, tmp_path):  # [[R-CLI-37]]

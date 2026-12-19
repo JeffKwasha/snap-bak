@@ -234,6 +234,11 @@ Conventions:
 | [[R-EXCL-66]] | SPEC.md | The report, What counts as a file, -v, Output formats |
 | [[R-EXCL-67]] | SPEC.md | The report, What counts as a file, -v, Output formats |
 | [[R-EXCL-68]] | SPEC.md | The report, What counts as a file, -v, Output formats |
+| [[R-EXCL-69]] | SPEC.md | Reading stored trees, and what the totals mean |
+| [[R-EXCL-70]] | SPEC.md | Reading stored trees, and what the totals mean |
+| [[R-EXCL-71]] | SPEC.md | Reading stored trees, and what the totals mean |
+| [[R-EXCL-72]] | SPEC.md | Reading stored trees, and what the totals mean |
+| [[R-EXCL-73]] | SPEC.md | Reading stored trees, and what the totals mean |
 | [[R-THROUGHPUT-01]] | SPEC.md | Throughput History |
 | [[R-THROUGHPUT-02]] | SPEC.md | Throughput History |
 | [[R-CLI-01]] | SPEC.md | CLI |

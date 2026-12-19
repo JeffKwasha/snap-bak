@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -612,6 +613,46 @@ def half_window_remaining(rj) -> bool:
     return length - elapsed >= length / 2
 
 
+def _find_rows(
+    data: list,
+) -> dict[str, list[tuple[str, int, bool]]]:
+    """`restic find --json`'s array as `snapshot id -> (path, size, is_dir)`.
+
+    A helper rather than an inline loop so its locals die on return: the last
+    snapshot object, its matches list and the last match dict would otherwise
+    stay referenced while the caller yields the batch's rows.
+
+    Directories and symlinks omit `size`, which is 0 bytes; a non-integer size
+    is treated the same way rather than guessed at. A snapshot whose `matches`
+    is not a list is left out entirely: yielding an empty listing would let the
+    caller read a malformed answer as "scanned, nothing found".
+    """
+    by_id: dict[str, list[tuple[str, int, bool]]] = {}
+    for snap_obj in data:
+        if not isinstance(snap_obj, dict):
+            continue
+        sid = snap_obj.get("snapshot")
+        if not isinstance(sid, str):
+            continue
+        matches = snap_obj.get("matches")
+        if not isinstance(matches, list):
+            continue
+        rows: list[tuple[str, int, bool]] = []
+        for match in matches:
+            if not isinstance(match, dict):
+                continue
+            path = match.get("path")
+            if not isinstance(path, str):
+                continue
+            size = match.get("size")
+            rows.append(
+                (path, size if isinstance(size, int) else 0,
+                 match.get("type") == "dir")
+            )
+        by_id[sid] = rows
+    return by_id
+
+
 class Runner:
     """Executes one resolved Job: backups, retention, and (opt-in) applies."""
 
@@ -675,10 +716,12 @@ class Runner:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, check=check, timeout=timeout
             )
+            # Lazy formatting: a listing can be tens of megabytes, and the
+            # f-string form built a second copy even with debug off.
             if result.stdout:
-                logger.debug(f"STDOUT: {result.stdout}")
+                logger.debug("STDOUT: %s", result.stdout)
             if result.stderr:
-                logger.debug(f"STDERR: {result.stderr}")
+                logger.debug("STDERR: %s", result.stderr)
                 # restic sometimes only warns on cache problems yet still succeeds;
                 # surface those so a misconfigured cache dir is visible.
                 if cmd and (
@@ -917,9 +960,15 @@ class Runner:
     # --- read-only repo inspection (the API apply.py is built on) ---
     #
     # Public because apply.py is a collaborator: planning and executing an
-    # apply-excludes legitimately needs to list snapshots and read one stored
-    # snapshot's metadata. Both degrade to empty on a dead repo rather than
-    # raising, so an inspection reports "nothing found" instead of crashing.
+    # apply-excludes legitimately needs to list snapshots and read stored
+    # snapshot metadata. Every one of them raises RepoQueryError when restic
+    # could not answer: an empty listing is indistinguishable from an empty
+    # repository, and an inspection must never report the second when it saw
+    # the first.
+
+    # Snapshot ids per `restic find`: enough that process startup is amortised,
+    # few enough that one batch's parsed JSON stays a bounded share of memory.
+    _FIND_BATCH = 8
 
     def repo_snapshots(self) -> list[dict]:
         """This job's snapshots in its repo, as restic's JSON objects.
@@ -952,16 +1001,99 @@ class Runner:
         return data
 
     def repo_listing(self, snapshot_id: str):
-        """(path, size, is_dir) triples for one stored snapshot (metadata only)."""
+        """(path, size, is_dir) triples for one stored snapshot (metadata only).
+
+        Raises `RepoQueryError` when restic could not list it; `[]` means
+        restic answered and the tree holds nothing to report.
+        """
         try:
             out = self.run_command(
                 self._restic_cmd("ls") + ["--long", snapshot_id],
                 timeout=config.REPO_CHECK_TIMEOUT,
             )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.error(f"Cannot list snapshot {snapshot_id[:8]}: {e}")
-            return []
+        except subprocess.CalledProcessError as e:
+            raise RepoQueryError(
+                self.repo.path, e.returncode, _stderr_excerpt(e)
+            ) from e
+        except subprocess.TimeoutExpired as e:
+            raise RepoQueryError(self.repo.path, None, f"timed out: {e}") from e
         return list(excludes.parse_ls_long(out.stdout or ""))
+
+    def repo_listings(
+        self, snapshot_ids: list[str]
+    ) -> Iterator[tuple[str, list[tuple[str, int, bool]]]]:
+        """Each named snapshot's tree, one batch of `restic find` at a time.
+
+        `restic ls` takes a single snapshot ID — a second positional argument is
+        a directory filter — so N snapshots cost N process starts, which is the
+        dominant cost when the repo is remote. `find` takes many `-s` IDs in
+        one invocation and emits a JSON *array* holding one object per
+        snapshot (keyed by full id) with the same `(path, size, type)` data
+        `ls --long` prints; `*` matches every path component, so nothing is
+        filtered before the job's own patterns are applied. Directories and
+        symlinks omit `size`, which maps to the 0 bytes `ls --long` reports
+        for them.
+
+        Batched, and yielded rather than returned: a whole-repo `find` would
+        hold every node of every snapshot as parsed JSON at once, which on a
+        large repo is several times the old per-snapshot peak. A batch bounds
+        it, and yielding one snapshot at a time lets the caller drop each
+        listing as it is consumed.
+
+        Yields `(id, rows)` in the order the ids were given, for the snapshots
+        `find` reported. A snapshot with no matches at all may be absent, and
+        the caller retries whatever was not listed with `repo_listing()`.
+
+        Raises `RepoQueryError` when a batch fails or its output cannot be
+        parsed, and stops there: later batches are not probed. restic already
+        said the read failed, and an empty answer would say it succeeded.
+        """
+        ids = list(snapshot_ids)
+        for start in range(0, len(ids), self._FIND_BATCH):
+            chunk = ids[start : start + self._FIND_BATCH]
+            cmd = self._restic_cmd("find") + ["--json"]
+            for sid in chunk:
+                cmd += ["-s", sid]
+            cmd.append("*")
+            # A batch does the work of len(chunk) `ls` calls, so its ceiling
+            # grows with the batch; one invocation is never given less than a
+            # single `ls` would have had.
+            timeout = config.REPO_CHECK_TIMEOUT * len(chunk)
+            try:
+                out = self.run_command(cmd, timeout=timeout)
+            except subprocess.CalledProcessError as e:
+                raise RepoQueryError(
+                    self.repo.path, e.returncode, _stderr_excerpt(e)
+                ) from e
+            except subprocess.TimeoutExpired as e:
+                raise RepoQueryError(
+                    self.repo.path, None, f"timed out: {e}"
+                ) from e
+            try:
+                data = json.loads(out.stdout or "[]")
+            except ValueError as e:
+                raise RepoQueryError(
+                    self.repo.path, None, f"unparseable listing: {e}"
+                ) from e
+            # The raw text is not needed once parsed, and it is the largest
+            # copy: dropping it here is what makes "bounded by a batch" true
+            # while the rows are yielded.
+            out = None
+            if not isinstance(data, list):
+                raise RepoQueryError(
+                    self.repo.path, None, "unparseable listing: expected a JSON array"
+                )
+            by_id = _find_rows(data)
+            # The parsed document is no longer needed: `by_id` holds every
+            # value the caller uses, so the match dicts can be freed now
+            # rather than when the batch's last row is consumed.
+            data = None
+            # Requested order, not the JSON order: restic lists newest-first,
+            # and a caller pairing this against its own id list needs a stable
+            # sequence.
+            for sid in chunk:
+                if sid in by_id:
+                    yield sid, by_id.pop(sid)
 
     def repo_ping(self) -> int | None:
         """`restic cat config`: None when the repo is readable, else its rc.
